@@ -44,6 +44,12 @@ if not defined CC (
 )
 echo        CC=%CC%
 
+rem 仓库不上传 rules/（本地规则可能含个人定制内容）。存在时打包，不存在时跳过，
+rem 程序仍会按 config.yaml 中的 rules_urls 下载远程规则。
+set "RULES_ARG="
+if exist "rules\*" set "RULES_ARG=--include-data-dir=rules=rules"
+if not defined RULES_ARG echo        提示：未找到 rules/，跳过打包本地规则；远程规则仍可下载。
+
 echo [3/4] Nuitka onefile build:
 "%PY%" -m nuitka ^
     --zig ^
@@ -53,14 +59,13 @@ echo [3/4] Nuitka onefile build:
     --jobs=-1 ^
     --include-package=crypto ^
     --include-package=resolvers ^
-    --include-data-dir=certs=certs ^
-    --include-data-dir=rules=rules ^
+    %RULES_ARG% ^
     --include-data-dir=assets=assets ^
     --windows-console-mode=force ^
     --windows-icon-from-ico=assets/ECHGUARD.ico ^
     --product-name=ECHGUARD ^
-    --product-version=1.0.0 ^
-    --file-version=1.0.0 ^
+    --product-version=1.0.1 ^
+    --file-version=1.0.1 ^
     --output-dir=dist ^
     --output-filename=ECHGUARD.exe ^
     main.py
@@ -72,7 +77,8 @@ if not exist "dist\ECHGUARD.exe" (
 
 echo [4/4] Stage and 7z:
 rem Release layout: ECHGUARD.exe + config.yaml + logs only.
-rem Certs/rules/assets are embedded in the exe; logs is created at runtime.
+rem Certs are NOT bundled: they are generated in certs/ next to the exe at runtime.
+rem Rules/assets are embedded in the exe; logs is created at runtime.
 set "RELEASE=dist\ECHGUARD-windows-x64"
 if exist "%RELEASE%" rmdir /s /q "%RELEASE%"
 mkdir "%RELEASE%"

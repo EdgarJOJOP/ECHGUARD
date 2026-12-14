@@ -357,12 +357,13 @@ class Config:
         return self._data.get("server", {}).get("doh", {}).get("enabled", True)
     @property
     def doh_cert_path(self) -> str:
-        return str(resolve_resource_path(
+        # 证书不在打包资源里：固定解析到可执行文件旁的 certs/（源码模式为项目根）。
+        return str(resolve_app_path(
             self._data.get("server", {}).get("doh", {}).get(
                 "cert_path", "certs/localhost.crt")))
     @property
     def doh_key_path(self) -> str:
-        return str(resolve_resource_path(
+        return str(resolve_app_path(
             self._data.get("server", {}).get("doh", {}).get(
                 "key_path", "certs/localhost.key")))
     @property
@@ -858,12 +859,12 @@ class Config:
         return self._data.get("server", {}).get("dot", {}).get("domain", "")
     @property
     def local_dot_cert_path(self) -> str:
-        return str(resolve_resource_path(
+        return str(resolve_app_path(
             self._data.get("server", {}).get("dot", {}).get(
                 "cert_path", "certs/localhost.crt")))
     @property
     def local_dot_key_path(self) -> str:
-        return str(resolve_resource_path(
+        return str(resolve_app_path(
             self._data.get("server", {}).get("dot", {}).get(
                 "key_path", "certs/localhost.key")))
     @property
@@ -891,12 +892,12 @@ class Config:
         return self._data.get("server", {}).get("doq", {}).get("domain", "")
     @property
     def local_doq_cert_path(self) -> str:
-        return str(resolve_resource_path(
+        return str(resolve_app_path(
             self._data.get("server", {}).get("doq", {}).get(
                 "cert_path", "certs/localhost.crt")))
     @property
     def local_doq_key_path(self) -> str:
-        return str(resolve_resource_path(
+        return str(resolve_app_path(
             self._data.get("server", {}).get("doq", {}).get(
                 "key_path", "certs/localhost.key")))
     @property

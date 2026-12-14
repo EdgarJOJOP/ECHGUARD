@@ -113,17 +113,21 @@ win记得安装360杀毒(https://sd.360.cn/ )比360安全管家管用。
 
 `pip install -r requirements.txt`
 
-# 2. 生成本地DOH服务所需证书(可选)
+# 2. 本地 DOH 服务证书（自动生成）
 
-证书创建命令.txt中的命令在openssl中进行生成(https://slproweb.com/products/Win32OpenSSL.html )，然后：
+程序启动时会自动检查并生成程序目录下的 `certs/localhost.crt` 和 `certs/localhost.key`（源码运行时是项目根目录；Windows 是 `ECHGUARD.exe` 所在目录；Linux 安装后是 `/opt/echguard`）。生成参数与 `证书创建命令.txt` 一致：EC secp384r1、SHA-384、365 天、CN=localhost，SAN 包含 `localhost`、`127.0.0.1`、`::1`。程序不依赖 openssl 命令行，证书也不会随可执行文件打包。
+
+已有有效证书会复用；证书缺失、损坏、过期或证书与私钥不匹配时会自动重建。证书不会进入发布包，首次启动时只在当前程序目录生成。实现使用 pyOpenSSL 校验已有证书，使用其底层 cryptography 构建证书；运行时不调用 openssl 命令行。
+
+如果客户端需要信任这张本地自签证书（可选），Windows 上可执行：
 1. 按下 Windows 键 + R，输入 `mmc` 打开 Microsoft 管理控制台。
 2. 在菜单中选择“文件” > “添加/删除管理单元”。
 3. 选择“证书”并点击“添加”。
 4. 选择“计算机帐户”，然后点击“完成”。
 5. 在控制台中展开“受信任的根证书颁发机构” > “证书”。
-6. 完成
+6. 导入 `certs/localhost.crt`，完成。
 
-linux上就简单了。。。。。。。
+Linux 上如果客户端需要信任证书，可在客户端使用 `--cacert /opt/echguard/certs/localhost.crt`，或按发行版方式把该证书加入客户端信任库。
 
 # 3. 开启全链路加密最后一块拼图ECH(可选)
 
@@ -136,9 +140,9 @@ linux上就简单了。。。。。。。
 
 `python main.py`
 
-打包后的运行目录只有三项：`echguard`（Windows 为 `ECHGUARD.exe`）、`config.yaml`、`logs`。证书、过滤规则、图标以及所有 Python 依赖都在可执行文件内部；`logs` 会在首次运行时自动生成。`config.yaml` 必须和可执行文件放在同一目录，程序不会自动生成配置文件。
+打包后的初始运行目录只有三项：`echguard`（Windows 为 `ECHGUARD.exe`）、`config.yaml`、`logs`。首次启动（或证书缺失时）会在同目录自动生成 `certs/` 文件夹，其中是 `localhost.crt`、`localhost.key`。过滤规则、图标以及所有 Python 依赖在可执行文件内部；`logs` 会在首次运行时自动生成。`config.yaml` 必须和可执行文件放在同一目录，程序不会自动生成配置文件。
 
-仓库不包含 `logs`、`certs`、`rules`、`__pycache__` 等运行或缓存目录；Windows/Linux 单文件包已将证书和规则打进可执行文件。源码方式运行前请在本机准备 `certs` 和 `rules` 目录及证书文件。
+仓库不包含 `logs`、`certs`、`rules`、`__pycache__` 等运行或缓存目录；Windows/Linux 单文件包不打包 `certs`，规则和图标打进可执行文件。源码方式运行不再要求手动准备证书，首次启动会在项目根目录自动生成 `certs/`；`rules/` 是可选的，存在时打包，不存在时跳过，程序仍按 `config.yaml` 的 `rules_urls` 下载远程规则。
 
 Windows 打包后带系统托盘：控制台窗口最小化后自动隐藏到托盘；右键托盘图标可选“打开窗口”“开机自启动”（勾选/取消，写入当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，值名 `ECHGUARD`，命令为当前运行的程序）和“退出”。托盘启动失败不会影响 DNS 服务；设置环境变量 `ECHGUARD_DISABLE_TRAY=1` 可禁用托盘。
 
@@ -147,7 +151,7 @@ Windows 打包后带系统托盘：控制台窗口最小化后自动隐藏到托
 Windows（Python 3.13 上 Nuitka 不再允许 `--mingw64`，下面使用 `--zig`；也可安装 MSVC Build Tools 后改用 `--msvc=latest`）：
 
 ```bat
-python -m pip install "nuitka[onefile]" ziglang pystray Pillow
+python -m pip install "nuitka[onefile]" ziglang pystray Pillow pyOpenSSL
 ```
 
 Linux（在 Debian / Ubuntu 上打包，不能在 Windows 上交叉编译 Linux 二进制）：
@@ -170,26 +174,25 @@ set "NUITKA_CACHE_DIR=%CD%\.nuitka-cache"
 %PY% -m nuitka --zig --assume-yes-for-downloads --onefile --lto=auto --jobs=-1 ^
     --include-package=crypto ^
     --include-package=resolvers ^
-    --include-data-dir=certs=certs ^
     --include-data-dir=rules=rules ^
     --include-data-dir=assets=assets ^
     --windows-console-mode=force ^
     --windows-icon-from-ico=assets/ECHGUARD.ico ^
     --product-name=ECHGUARD ^
-    --product-version=1.0.0 ^
-    --file-version=1.0.0 ^
+    --product-version=1.0.1 ^
+    --file-version=1.0.1 ^
     --output-dir=dist ^
     --output-filename=ECHGUARD.exe ^
     main.py
 ```
 
-也可以直接运行一键脚本（自动查找 `ziglang` 包内的 `zig.exe`、生成 `dist\ECHGUARD-windows-x64\` 并压缩为 `ECHGUARD-windows-x64.7z`）。解压后的 `ECHGUARD-windows-x64` 目录只有 `ECHGUARD.exe`、`config.yaml`、`logs` 三项：
+也可以直接运行一键脚本（自动查找 `ziglang` 包内的 `zig.exe`、生成 `dist\ECHGUARD-windows-x64\` 并压缩为 `ECHGUARD-windows-x64.7z`）。解压后的初始目录只有 `ECHGUARD.exe`、`config.yaml`、`logs` 三项，首次运行后生成 `certs`：
 
 ```bat
 packaging\windows\build_win.bat
 ```
 
-说明：`--onefile` 把 Python 依赖、证书、规则、图标全部打进单个可执行文件；`config.yaml` 不打包进 exe，必须和 exe 放在同一目录，`logs` 由程序运行时创建。安装 `zstandard`（`nuitka[onefile]` 已包含）后 Nuitka 会压缩单文件，产物更小、启动解压更快。`--windows-console-mode=force` 保留控制台窗口，才能最小化到托盘。Python 3.13 + Zig 0.16/0.17 下实测 `--lto=yes` 会在 `lld-link` 阶段报未定义符号，因此 Windows 命令使用 `--lto=auto`（对 Zig 实际不启用 LTO）；如果已安装 MSVC Build Tools，可把 `--zig` 换成 `--msvc=latest` 并用 `--lto=yes` 获得链接时优化。仓库未包含 `openssl-4.0.0-Windows-x64` 目录；如启用 ECH 需要自行下载 OpenSSL 4.0 x64，在打包命令中加 `--include-data-dir=openssl-4.0.0-Windows-x64=openssl-4.0.0-Windows-x64`，并把 `config.yaml` 的 `tls.openssl4_dll_path` 改成相对路径 `openssl-4.0.0-Windows-x64`（程序会在 exe 目录或解包资源目录中查找）。测试或受限环境中可设置 `ECHGUARD_NO_ELEVATE=1` 跳过自动提权（低端口与 ARP 防护可能不可用）。
+说明：`--onefile` 把 Python 依赖、规则、图标打进单个可执行文件；`config.yaml` 不打包进 exe，必须和 exe 放在同一目录，`logs` 由程序运行时创建，`certs` 由程序首次启动时在 exe 旁自动生成。安装 `zstandard`（`nuitka[onefile]` 已包含）后 Nuitka 会压缩单文件，产物更小、启动解压更快。`--windows-console-mode=force` 保留控制台窗口，才能最小化到托盘。Python 3.13 + Zig 0.16/0.17 下实测 `--lto=yes` 会在 `lld-link` 阶段报未定义符号，因此 Windows 命令使用 `--lto=auto`（对 Zig 实际不启用 LTO）；如果已安装 MSVC Build Tools，可把 `--zig` 换成 `--msvc=latest` 并用 `--lto=yes` 获得链接时优化。仓库未包含 `openssl-4.0.0-Windows-x64` 目录；如启用 ECH 需要自行下载 OpenSSL 4.0 x64，在打包命令中加 `--include-data-dir=openssl-4.0.0-Windows-x64=openssl-4.0.0-Windows-x64`，并把 `config.yaml` 的 `tls.openssl4_dll_path` 改成相对路径 `openssl-4.0.0-Windows-x64`（程序会在 exe 目录或解包资源目录中查找）。测试或受限环境中可设置 `ECHGUARD_NO_ELEVATE=1` 跳过自动提权（低端口与 ARP 防护可能不可用）。
 
 ## 4.3 Debian / Ubuntu（Linux）打包命令
 
@@ -210,7 +213,6 @@ bash packaging/linux/build_linux.sh
 python3 -m nuitka --onefile --lto=yes --jobs="$(nproc)" \
     --include-package=crypto \
     --include-package=resolvers \
-    --include-data-dir=certs=certs \
     --include-data-dir=rules=rules \
     --include-data-dir=assets=assets \
     --output-dir=dist-linux/build \
@@ -227,7 +229,7 @@ sudo apt-get install -y ./dist-linux/echguard-debian-amd64.deb
 sudo apt-get install -y ./dist-linux/echguard-ubuntu-amd64.deb
 ```
 
-`.deb` 安装后 `/opt/echguard` 同样只有三项：`echguard`、`config.yaml`、`logs`。证书、规则、图标和依赖都打进可执行文件。`postinst` 会自动执行 `systemctl daemon-reload`、`systemctl enable echguard.service` 并启动服务。管理脚本不在程序目录里，而是安装到 `/usr/bin/echguard-manage`。常用管理命令：
+`.deb` 安装后 `/opt/echguard` 初始同样只有三项：`echguard`、`config.yaml`、`logs`；服务启动时会在 `/opt/echguard/certs` 自动生成证书（服务以 root 运行）。规则、图标和依赖都打进可执行文件，证书不打包。`postinst` 会自动执行 `systemctl daemon-reload`、`systemctl enable echguard.service` 并启动服务。管理脚本不在程序目录里，而是安装到 `/usr/bin/echguard-manage`。常用管理命令：
 
 ```bash
 sudo echguard-manage status
@@ -236,7 +238,7 @@ sudo echguard-manage enable|disable
 sudo echguard-manage logs
 ```
 
-`dist-linux/echguard-linux-amd64.tar.gz` 只包含 `echguard`、`config.yaml`、`logs` 三项，解压后进入该目录可直接运行 `./echguard`。需要 systemd 开机自启时使用 `.deb` 安装；源码目录里的 `packaging/linux/manage.sh` 仍可用于写入/管理 systemd 服务。
+`dist-linux/echguard-linux-amd64.tar.gz` 初始只包含 `echguard`、`config.yaml`、`logs` 三项，解压后进入该目录可直接运行 `./echguard`；首次运行会在当前目录生成 `certs/`。需要 systemd 开机自启时使用 `.deb` 安装；源码目录里的 `packaging/linux/manage.sh` 仍可用于写入/管理 systemd 服务。
 
 注意：Nuitka 生成的 Linux 程序依赖构建机的 glibc，只能运行在 glibc 相同或更新的系统上；要兼容更老的 Debian/Ubuntu，请在仍维护且较旧的发行版（例如 Debian 12 / Ubuntu 22.04）上构建。本仓库不包含 Linux 编译产物；需要在 Linux 上运行上述脚本生成 `.deb` / `.tar.gz`。
 

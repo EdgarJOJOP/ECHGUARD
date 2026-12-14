@@ -41,9 +41,10 @@ import dns.flags
 
 # 确保资源目录在 sys.path 中
 # 运行形态：源码 / Nuitka 单文件 / Nuitka 目录。
-# APP_DIR 是 exe 所在目录（config.yaml、logs 在这里）；
-# RESOURCE_DIR 是内置资源目录（certs/、rules/、assets/ 在单文件模式下位于临时解包目录）。
+# APP_DIR 是 exe 所在目录（config.yaml、logs、自动生成的 certs 在这里）；
+# RESOURCE_DIR 是内置资源目录（rules/、assets/ 在单文件模式下位于临时解包目录）。
 from runtime_paths import APP_DIR, RESOURCE_DIR, launch_argv, resolve_resource_path
+from cert_bootstrap import ensure_certificates_for_config
 
 PROJECT_ROOT = RESOURCE_DIR
 if str(PROJECT_ROOT) not in sys.path:
@@ -1271,6 +1272,18 @@ class DNSProxyApp:
             except Exception as e:
                 logger.debug("NTP 定时校准异常: %s", e)
 
+    def _ensure_local_certificates(self):
+        """启动本地加密服务前检查/自动生成本地 TLS 证书。
+
+        证书不随可执行文件打包，固定写入 APP_DIR/certs；生成失败只记录错误，
+        DoH/DoT/DoQ 会按各自逻辑拒绝在缺少证书时启动，不会降级为明文。
+        """
+        logger = logging.getLogger("echguard.app")
+        try:
+            ensure_certificates_for_config(self.config)
+        except Exception as e:
+            logger.error("本地 TLS 证书自动生成失败: %s", e)
+
     async def start(self):
         """启动所有服务"""
         logger = logging.getLogger("echguard.app")
@@ -1279,6 +1292,9 @@ class DNSProxyApp:
         # 等待远程规则加载完成后再启动服务器，防止查询涌入时规则还未就绪
         if self._filter_reload_task is not None:
             await self._filter_reload_task
+
+        # 证书位于可执行文件旁的 certs/，首次启动自动生成。
+        self._ensure_local_certificates()
 
         # 启动 DoH 服务器（IPv4 + IPv6）
         if self.config.doh_enabled:
@@ -1526,6 +1542,7 @@ class DNSProxyApp:
     async def start_local_servers(self):
         """网络恢复时重新启动所有本地加密 DNS 服务"""
         logger = logging.getLogger("echguard.app")
+        self._ensure_local_certificates()
         if self.doh_server and self.config.doh_enabled:
             try:
                 await self.doh_server.start()

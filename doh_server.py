@@ -1974,14 +1974,14 @@ class DoHServer:
         协议可用集合由 ``server.doh.protocols`` 决定（降级链 h3 → h2 → h1.1）。
         """
         if not (os.path.exists(self.cert_path) and os.path.exists(self.key_path)):
-            # 安全：证书缺失时绝不静默降级为明文 HTTP，否则 DNS 查询明文外泄/可篡改
+            # 安全：证书缺失时绝不静默降级为明文 HTTP，否则 DNS 查询明文外泄/可篡改。
+            # 正常情况下 main 启动时已通过 cert_bootstrap 自动生成；走到这里说明
+            # 自动生成/写入失败（例如 certs 目录无权限）。
             logger.error(
-                "SSL 证书不存在，DoH 拒绝启动（不再降级为明文）。请生成证书:\n"
-                "  cd %s\n"
-                "  openssl req -x509 -nodes -days 365 -newkey rsa:4096 "
-                "-keyout certs/localhost.key -out certs/localhost.crt "
-                "-config openssl.conf -extensions v3_req",
-                os.path.dirname(os.path.dirname(os.path.abspath(self.cert_path))),
+                "SSL 证书不存在或自动生成失败，DoH 拒绝启动（不再降级为明文）: %s / %s；"
+                "请检查可执行文件旁 certs 目录的写入权限",
+                self.cert_path,
+                self.key_path,
             )
             return
 

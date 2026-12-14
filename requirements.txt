@@ -6,6 +6,8 @@ dnspython>=2.8.0
 # ImportError（旧代码把这个异常吞掉 → 所有 DS/DNSKEY 链验证返回 None →
 # 严格模式把“无法证明”误判成“签名被剥离”）。必须显式安装。
 cryptography>=50.0.0
+# 本地 TLS 证书校验（证书构建使用其底层 cryptography；不依赖 openssl 命令行）。
+pyOpenSSL>=24.0.0
 # 上游 DoH（HTTP/2，ALPN=h2；sni_hostname 直连 IP 需要较新的 httpcore）
 httpx>=0.28.0
 httpx[http2]

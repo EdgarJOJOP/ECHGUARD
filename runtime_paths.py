@@ -2,12 +2,12 @@
 
 本项目的发布形态是「一个可执行文件 + config.yaml + logs」：
 
-* ``APP_DIR``：用户可见的目录，存放 ``config.yaml``，运行时生成 ``logs``。
-  源码运行时就是项目根目录；Nuitka 单文件（--onefile）运行时是 exe 所在目录，
-  而不是 Nuitka 的临时解包目录。
-* ``RESOURCE_DIR``：只读资源所在目录，存放打包进程序的 ``certs/``、``rules/``、
-  ``assets/`` 等。源码运行时与 ``APP_DIR`` 相同；Nuitka 单文件运行时是临时解包
-  目录（程序退出后自动删除，不会在 exe 旁边留下任何文件）。
+* ``APP_DIR``：用户可见的目录，存放 ``config.yaml``、运行时生成 ``logs`` 和
+  自动生成的 ``certs/``。源码运行时就是项目根目录；Nuitka 单文件（--onefile）
+  运行时是 exe 所在目录，而不是 Nuitka 的临时解包目录。
+* ``RESOURCE_DIR``：只读资源所在目录，存放打包进程序的 ``rules/``、``assets/``
+  等。源码运行时与 ``APP_DIR`` 相同；Nuitka 单文件运行时是临时解包目录
+  （程序退出后自动删除，不会在 exe 旁边留下任何文件）。证书不在此处打包。
 
 注意：Nuitka 单文件运行时 ``sys.executable`` 指向临时解包目录里的 python.exe，
 不能用来定位当前目录；``__compiled__.containing_dir``（缺失时用

@@ -5,7 +5,7 @@
 #   bash packaging/linux/build_linux.sh
 # 可选环境变量：
 #   PYTHON=python3.12       指定构建用 Python
-#   VERSION=1.0.0           包版本
+#   VERSION=1.0.1           包版本
 #   NUITKA_LTO=yes|no       是否启用 LTO（默认 yes）
 #   JOBS=4                  并行编译数（默认 CPU-1）
 #   OUT_DIR=dist-linux      输出目录
@@ -16,7 +16,7 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-1.0.1}"
 PYTHON="${PYTHON:-python3}"
 OUT_DIR="${OUT_DIR:-${ROOT_DIR}/dist-linux}"
 NUITKA_LTO="${NUITKA_LTO:-yes}"
@@ -81,6 +81,15 @@ for icon in "assets/ECHGUARD.ico" "assets/ECHGUARD.png"; do
     fi
 done
 
+# 仓库不上传 rules/（本地规则可能含个人定制内容）。存在时打包，不存在时跳过，
+# 程序仍会按 config.yaml 中的 rules_urls 下载远程规则。
+RULES_ARGS=()
+if [[ -d "${ROOT_DIR}/rules" ]]; then
+    RULES_ARGS+=(--include-data-dir=rules=rules)
+else
+    echo "提示：未找到 rules/，跳过打包本地规则；远程规则仍可按 config.yaml 下载。"
+fi
+
 rm -rf "${OUT_DIR}/build"
 mkdir -p "${OUT_DIR}/build"
 
@@ -91,8 +100,7 @@ mkdir -p "${OUT_DIR}/build"
     --jobs="${NU_JOB}" \
     --include-package=crypto \
     --include-package=resolvers \
-    --include-data-dir=certs=certs \
-    --include-data-dir=rules=rules \
+    "${RULES_ARGS[@]}" \
     --include-data-dir=assets=assets \
     --product-name=ECHGUARD \
     --product-version="${VERSION}" \
@@ -111,7 +119,8 @@ rm -rf "${STAGE}"
 mkdir -p "${STAGE}/DEBIAN" "${STAGE}/lib/systemd/system" \
          "${STAGE}/opt/echguard" "${STAGE}/usr/bin"
 # /opt/echguard 只保留三项：可执行文件、config.yaml、logs。
-# 证书、规则、图标等全部已打进单文件程序；systemd 服务在 /lib/systemd/system，
+# 证书不打包：程序启动时在 /opt/echguard/certs 自动生成（服务以 root 运行，目录可写）。
+# 规则、图标等打进单文件程序；systemd 服务在 /lib/systemd/system，
 # 管理命令安装到 /usr/bin，不在程序目录里放额外文件。
 cp -a "${BUILD_BIN}" "${STAGE}/opt/echguard/echguard"
 cp -a "${ROOT_DIR}/config.yaml" "${STAGE}/opt/echguard/config.yaml"
