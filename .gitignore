@@ -1,0 +1,15 @@
+# Local runtime data
+logs/
+certs/
+rules/
+__pycache__/
+**/__pycache__/
+*.pyc
+
+# Local build caches and build outputs
+.build-venv/
+.nuitka-cache/
+.nuitka-tmp/
+dist/
+dist-linux/
+build/

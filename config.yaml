@@ -1,0 +1,675 @@
+# ============================================================
+# DNS 加密代理 - 全局配置文件（支持热加载）
+# 修改文件后自动检测变更：
+#   * filter / cache / hosts 变更即时重载过滤与缓存相关逻辑；
+#   * upstream.dnssec.* 变更即时同步到运行中的 validator；
+#   * 监听地址/端口、上游服务器列表（doh/dot/doq/root_servers）变更
+#     需要重启进程才能生效。
+# ============================================================
+
+server:
+  # 本地 DoH 服务（HTTPS 加密 DNS）
+  doh:
+    enabled: true
+    host: 127.0.0.1              # IPv4 监听地址
+    port: 443                  # DoH 端口
+    path: /dns-query
+    cert_path: certs/localhost.crt
+    key_path: certs/localhost.key
+    # ------------------------------------------------------------
+    # 内部明文站点地址（h3 / TLS 前端把请求转发进来的地方，仅本机使用）
+    #   只接受回环地址：127.0.0.1 / ::1 / localhost
+    #   该站点是**明文 HTTP**，仅靠一个进程内随机 token 保护，绑到非回环
+    #   会把"内部"通道暴露到局域网；填了非回环值会被忽略并回退 127.0.0.1。
+    #   选 ::1 时内部站点走 IPv6（前端会自动补方括号拼 URL）。
+    internal_host: "127.0.0.1"
+    # ------------------------------------------------------------
+    # 协议开关（降级链 h3 → h2 → h1.1；三者全关时回落 HTTP/1.1）
+    #   http1_1: HTTP/1.1 over TLS（ALPN=http/1.1）
+    #   http2  : HTTP/2 over TLS（ALPN=h2）
+    #            ⚠ Windows 11 原生"加密 DNS"客户端只支持 HTTP/2，
+    #              关闭此项会导致系统级 DoH 完全不可用（浏览器自带的
+    #              DoH 客户端不受影响）。
+    #   http3  : HTTP/3 over QUIC（UDP 与服务端口相同），需要 aioquic。
+    #            注意：Win11 原生客户端目前不支持 HTTP/3（Dnscache 没有
+    #            QUIC 实现），该开关只对支持 H3 的客户端生效。
+    # 客户端连接时按"它支持的最高协议"选择；服务端按上表广告能力。
+    protocols:
+      http1_1: true
+      http2: true
+      http3: true
+    # IPv6 支持（同时监听 IPv6）
+    ipv6:
+      enabled: true
+      host: ::1
+      port: 443
+
+  # 本地 DoT 服务（DNS over TLS，RFC 7858）
+  dot:
+    enabled: false               # 默认关闭，设为 true 开启
+    host: 127.0.0.1             # IPv4 监听地址
+    port: 853                   # 标准 DoT 端口
+    domain: ''                  # 服务器域名（SNI），留空则使用证书 CN
+    cert_path: certs/localhost.crt
+    key_path: certs/localhost.key
+    ipv6:
+      enabled: false
+      host: ::1
+      port: 853
+
+  # 本地 DoQ 服务（DNS over QUIC，RFC 9250）
+  doq:
+    enabled: false               # 默认关闭，设为 true 开启
+    host: 127.0.0.1             # IPv4 监听地址
+    port: 853                   # 标准 DoQ 端口
+    domain: ''                  # 服务器域名（SNI），留空则使用证书 CN
+    cert_path: certs/localhost.crt
+    key_path: certs/localhost.key
+    ipv6:
+      enabled: false
+      host: ::1
+      port: 853
+
+  # 本地纯 DNS 服务器（UDP 53，不加密，默认关闭）
+  plain_dns:
+    enabled: true               # 默认关闭，设为 true 开启
+    host: 127.0.0.1             # IPv4 监听地址
+    port: 53                    # 标准 DNS 端口（需要管理员权限）
+    ipv6:
+      enabled: true
+      host: ::1
+    # 迭代解析（根→TLD→权威）配置已提升为顶层 `iterative:` 段（与 upstream:
+    # 同级），见本文件后部"迭代解析上游"一节。
+
+# ============================================================
+# 上游 DNS 服务器
+# 并行查询所有启用的上游，取最快响应
+# ============================================================
+upstream:
+  # 加密上游总开关（DoH/DoT/DoQ）
+  #   true  = 按下面 doh/dot/doq 列表创建加密上游（默认）
+  #   false = 不创建、不运行任何加密上游：doh/dot/doq 列表按空处理 →
+  #           不建 DoH/DoT/DoQ 连接、不创建共享 DoH session、不启动 ECH
+  #           fetcher、不启动 DoQ 脏连接清理任务，也不做 bootstrap 域名解析
+  #           （bootstrap 解析器对象仍会创建，但不会发起任何查询）。
+  #           查询只走顶层 iterative:（根→TLD→权威）。
+  #           想"独立只用迭代解析作为上游"时设为 false；
+  #           若同时 iterative.enabled=false 则没有任何上游（全部 SERVFAIL，启动会告警）。
+  #   注意：本段下的 dnssec: 配置不受此开关影响，始终完整生效——
+  #         它就是 resolver 层统一验证链的配置，iterative 的响应同样经过它
+  #         （迭代器内部另有 strict_dnssec 全链自举验证）。
+  enabled: true
+  # bootstrap DNS：仅用于解析 DoH/DoT/DoQ 服务器的 IP 地址
+  # 包含 IPv4 + IPv6 双栈 DNS 服务器
+  # （upstream.enabled=false 时不会发起任何 bootstrap 查询）
+  # 说明（实测修正，原注释称"权威服务器对非白名单终端仅返回空应答"不成立）：
+  #   实测根/TLD/权威对直连查询正常返回 referral 与 answer。国内域名迭代解析
+  #   此前失败的真实原因是本项目的判定逻辑，而非权威拒答：
+  #     a) 该区本身未签名（如 baidu.com / qq.com：父区 .com 用 opt-out NSEC3
+  #        区间覆盖证明其无 DS）。旧判定拒绝采纳 opt-out 覆盖 → 逐级升到 com.
+  #        碰到 DS → 误判为"签名区却无 RRSIG"→ 合法响应被当剥离攻击丢弃；
+  #        （已按 RFC 5155 §8.6 修正：DS 查询的无匹配 NSEC3 情形可用
+  #         opt-out 覆盖 + 父区验签证明 → insecure）
+  #     b) 少数上游即使收到 DO=1 也不返回 RRSIG（实测阿里 DoH 查 example.com
+  #        即无 RRSIG），这类响应按 insecure 放行（require_rrsig=false 时）。
+  bootstrap_resolvers:
+    - 52.80.66.66
+    - 223.5.5.5
+    - 114.114.114.114
+    - 119.29.29.29
+    - 180.184.1.1
+    - 2400:7fc0:849e:200::4
+    - 2400:3200::1
+    - 2402:4e00::
+    - 2404:c2c0:85d8:901::4
+    - 2400:7fc0:849e:200::8
+
+  # ============================================================
+  # 上游优选配置
+  # 实测核对（审计结论）：
+  #   * 首波候选 = _select_encrypted_upstreams(count=3)：按健康评分排序取前 3
+  #     （延迟扣分/失败扣分/协议加成），不读下面两项。
+  #   * preferred_count / suffix_dedup 只被 _select_preferred_servers 使用，
+  #     而它的唯一调用点是多上游一致性验证的后台对照抽样
+  #     （response_verification.consistency）——该功能当前 enabled: false，
+  #     因此这两项目前不产生任何实际效果（开启后即生效）。
+  # ============================================================
+  preferred_count: 5          # 一致性验证后台对照的优选上游数量（consistency 关闭时不生效）
+  suffix_dedup: true          # 上述优选是否避免同后缀域名（consistency 关闭时不生效）
+
+  # ============================================================
+  # 上游 DoH 协议策略（HTTP/1.1 永久禁用，不可配置开启）
+  #   http3: true = 首选 HTTP/3（QUIC，aioquic）——服务器不支持时自动降级 http2
+  #   http2: true = 其次 HTTP/2（ALPN=h2）
+  # ALPN 未协商到 h2/h3 的上游（只支持 HTTP/1.1）按**失败**处理，
+  # 绝不静默降级到明文 HTTP/1.1。两项都关时强制 http2=true。
+  # 注意：只约束上游；本地 DoH 前端对外协议仍由 server.doh.protocols 决定。
+  # ============================================================
+  doh_protocols:
+    http3: true
+    http2: true
+
+  doh:
+    - https://dns.alidns.com/dns-query
+    - https://doh.pub/dns-query
+    - https://dns.adguard-dns.com/dns-query
+    - https://dns.cloudflare.com/dns-query
+    - https://dns11.quad9.net/dns-query
+    - https://sm2.doh.pub/dns-query          # 腾讯国密SM2加密DNS
+    - https://doh.360.cn/dns-query
+    - https://doh.dns.sb/dns-query
+    - https://doh.onedns.net/dns-query
+  dot:
+    - dns.alidns.com
+    - dot.pub
+    - dot.onedns.net
+    - dot.sb
+    - dns.adguard-dns.com
+    - one.one.one.one
+    - 1dot1dot1dot1.cloudflare-dns.com
+  doq:
+    - quic://dns9.quad9.net:853
+    - quic://dns.alidns.com:853
+    - quic://dns-unfiltered.adguard.com:853
+
+  # ============================================================
+  # DNSSEC 验证配置（原顶层 dnssec: 段移入此处）
+  # 对全部上游完整生效——包括 iterative:；upstream.enabled=false 时照常生效。
+  # ============================================================
+  dnssec:
+    enabled: true                     # 全局 DNSSEC 验证开关
+    # 验证模式:
+    #   ad_check       - 仅检查 AD 位（快速，依赖上游验证）
+    #   strict         - 严格本地验证 RRSIG 签名链（安全但较慢）
+    mode: ad_check
+    # 是否丢弃验证失败的响应（bogus）
+    drop_bogus: true
+    # strict 模式下：响应不带 RRSIG（且父区有 DS）时是否判为 bogus 丢弃。
+    # 默认 false：多数国内 DoH 上游（阿里/腾讯等）即使客户端带 DO=1 也不返回
+    # RRSIG，开启后会导致几乎所有域名解析失败；仅在确认所有上游都支持
+    # DNSSEC 数据传输时再开启。
+    #
+    # 本项**同时作用于迭代解析上游**（iterative:）。纯迭代模式下如果链路
+    # 根本不提供 DNSSEC 记录（实测：根区 `. DNSKEY` 被中间盒回成
+    # NXDOMAIN、应答里没有任何 RRSIG/NSEC3），strict 验证连内置信任锚都
+    # 建立不起来，此时：
+    #   false → 按「未验证放行」处理，并每 60 秒打一条 WARNING 说明链路
+    #           不支持 DNSSEC（不再逐域名丢弃 → 日志里的「严格模式丢弃 +
+    #           迭代解析连续 N 轮全部失败」不会再出现）；
+    #   true  → 保持 fail-closed，所有应答一律 SERVFAIL（安全优先）。
+    # 想确认真实防护效果：把本项设为 true 后能正常解析，才说明这条链路
+    # 真的在做 DNSSEC 验证（例如改用会下发 DNSSEC 记录的加密上游）。
+    require_rrsig: false
+
+# ============================================================
+# 迭代解析上游（根 → TLD → 权威；与 upstream: 同级的独立上游）
+# ------------------------------------------------------------
+# 与 upstream: 的加密上游共用同一套「上游选择/调度」代码：
+#   * 健康评分排序选首波候选（_select_encrypted_upstreams：延迟扣分、
+#     失败扣分、协议加成；iterative 计为 DoH 同级加成）
+#   * 首波 → 备用波调度（_parallel_resolve_once / _try_upstream_wave）
+#   * 查询失败计数、连续失败 5 次自动禁用、_auto_recover()/reenable_all() 自动恢复
+#   * 波次含 iterative 时按迭代器 total_timeout 放大该波 deadline，避免被
+#     parallel_timeout 截断（total_timeout 由 iterative.timeout_ms、max_depth、
+#     根服务器数量共同推得：当前配置为 27s，见 plain_dns_server.IterativeResolver）
+# 说明（避免误解）：
+#   upstream.preferred_count / upstream.suffix_dedup 只作用于「多上游一致性
+#   验证」的后台对照抽样（_select_preferred_servers 的唯一调用点，
+#   response_verification.consistency 关闭时不执行）；
+#   两者都不参与首波候选的挑选（该处为健康评分 + 固定 count=3），
+#   而迭代解析用 IP 根列表、不涉及 bootstrap 域名解析。
+# upstream.enabled=false 时，它是唯一上游（想"独立只用迭代解析"就这样配）。
+# DNSSEC：每跳收集 RRSIG，最终用内置 IANA 根信任锚做全链验证（strict_dnssec）。
+# ============================================================
+iterative:
+  enabled: false            # 是否启用迭代解析上游（注册为上游参与优选）
+  # 迭代优先：true = 首波直接用根服务器迭代（完全不依赖第三方 DoH，
+  #   单查询通常 1-5s；超过首波预算 6s 后由加密上游兜底）；
+  #   false = 加密上游首波优先（25-100ms），迭代只做备用/兜底。
+  prefer: true
+  # 根服务器列表（留空或省略则使用内置 IANA 根列表）
+  root_servers: ["2001:7fd::1","2001:500:2f::f","2001:503:c27::2:30","193.0.14.129","192.5.5.241","192.58.128.30"]
+  # 单跳查询超时（毫秒）
+  timeout_ms: 5000
+  # 每跳并行协程数：同一跳**同时**向 2 台候选服务器发非递归查询，哪个先回用
+  #   哪个（先回者胜）；任一台失败立即补发下一台。已失败的服务器超过本跳候选
+  #   总数的一半时**放弃本跳**（不再死磕剩下的服务器），迭代整体失败后回退到
+  #   按健康评分排序的优选加密上游（DoH/DoT/DoQ）。范围 1-preferred_count，默认 2。
+  hop_parallel: 2
+  # QNAME 最小化（RFC 9156）：向根/TLD 只发送「下一级名字」——
+  #   根只看到 com.、com. 只看到 example.com.，完整查询名只发给最终权威。
+  #   作用：减少隐私泄露（根/TLD 看不到完整域名）与根区负载。
+  #   对实现不规范的权威会自动回退全名查询（不会因此解析失败）。
+  #   排障时可临时设为 false 做对照（缓存起跳的查询本来就会跳过最小化）。
+  qname_minimization: true
+  # 迭代最大深度（根→TLD→权威的跳数上限）
+  # 注意：**每跟一次 CNAME 也算一跳**，而 bilibili 这类站点的 CNAME 链常有 4-6 级
+  #（s1.hdslb.com → bstatic.hdslb.com → s1.hdslb.com.a.bdydns.com → opencdncloud*.jomodns.com），
+  # 再加上无 glue 的 NS 名还要单独迭代一遍；8 跳会在边界上频繁失败，因此放大到 16。
+  max_depth: 32
+  # 严格 DNSSEC：签名链验证失败（bogus）时丢弃响应返回 SERVFAIL
+  # false = 跳过多余的 DNSKEY/DS 链验证（实测同一批域名快 2-3 倍）；
+  # 未签名/无法证明的响应直接放行（安全性与"上游不返回 DNSSEC 记录"时一致）。
+  #
+  # 补充（链路完全不提供 DNSSEC 记录时，2026-11-10）：
+  #   strict_dnssec=true 需要**根区 DNSKEY 能被内置信任锚验签**才能工作。
+  #   纯迭代模式没有加密上游可回退，如果本机链路/上游不下发 DNSSEC 记录
+  #   （实测形态：根区 `. DNSKEY` 回 NXDOMAIN、DS 的 NODATA 只有 SOA、
+  #   应答里没有任何 RRSIG），本程序会：
+  #     * 在启动预热的 WARNING 里明确说明「本链路/上游不下发 DNSSEC 记录」；
+  #     * 按 upstream.dnssec.require_rrsig 决定放行还是 SERVFAIL：
+  #         false（默认）→ 记为 dnssec_absent 并「未验证放行」（服务可用）；
+  #         true          → fail-closed，全部 SERVFAIL（安全优先）；
+  #     * 每 60 秒自动重探一次根区 DNSKEY，链路恢复后立即回到完整验证。
+  #   历史实测（条件性结论，不是本机默认事实）：在「IPv4 被镜像、IPv6 正常」
+  #   的线路上，改走真族后 nic.cz / isc.org / org DS 等签名域名判 secure，
+  #   dnssec-failed.org 被正确丢弃 —— 纯迭代、不需要任何 DoH/DoT/DoQ。
+  #   2026-11-28 本机复测：两族的根都能提供根区签名证明，上述降级不再触发。
+  strict_dnssec: true
+  # ------------------------------------------------------------
+  # 地址族策略（**不预设哪一族是镜像，按实测判定**）
+  #   背景：中国大陆的 IPv4 方向常见运营商根镜像/透明转发；IPv6 方向通常
+  #   直达真实根。但"镜像"分两种，必须严格区分：
+  #     ① 缓存型镜像：只回缓存/自己编的数据，**无法对随机名字现场生成
+  #        根区签名的 NSEC** → 本程序判为镜像族，不用于起跳与链验证；
+  #     ② 透明转发型镜像：把查询转给真根并原样返回，数据与真根一致，
+  #        DNSSEC 可完整验签 → DNSSEC 层面与真根等价，不会被剔除。
+  #   判据（`probe_root_authenticity`）：向每台根发随机不存在 TLD 的查询，
+  #   只有返回「NXDOMAIN + 根 DNSKEY 可验签的 NSEC 且区间覆盖该名字」才算
+  #   能提供根区否定证明；IPv4 / IPv6 两侧**各自独立判定**并分开记录。
+  #   2026-11-28 本机实测：配置的 6 台根（IPv4 3 台 + IPv6 3 台）全部能提供
+  #   可验签的根区否定证明，根 NS TTL 恒为 518400（连测 3 次不递减，排除
+  #   缓存型镜像）。即两族都是"能提供完整签名证明的根"。
+  #   取证命令：test_dnssec_iterative_e2e.py --forensic
+  #   auto   默认。启动时自动判定两族各自能否提供根区签名证明：
+  #            · 判据同上（随机 NSEC 可验签 + 区间覆盖），缓存 600s，
+  #              结论变化才告警；
+  #            · 只判定出一族为真时，解析的**每一跳**都优先走真族
+  #              （该跳没有真族地址时自动回退全族，可用性不降）。
+  #   ipv4   强制只用 IPv4（例如只有 v4 可用；若该族被判定为缓存型镜像，
+  #           DNSSEC 通常不可验证，建议配 ipv4_verify=corroborate）。
+  #   ipv6   强制只用 IPv6（想让 DNSSEC 真正生效就选这个）。
+  # 注意：DNSSEC 的信任链验证**始终优先走能提供签名证明的族**（即使
+  #   family=ipv4），否则镜像链路上永远算不出证据，等于放弃验证能力。
+  family: auto
+  # 「被判定为镜像的地址族」这条路径的验证策略：
+  #   strict      默认。维持 strict DNSSEC 判定：镜像链路上通常拿不到证据，
+  #               于是按 upstream.dnssec.require_rrsig 决定放行/丢弃；
+  #               **只有这一档会为每条"代答族未验证放行"打 WARNING**。
+  #   corroborate **最大有效能防中间人**：
+  #               凡是走了被判定为镜像族的应答，都用另一族（真族）把同一问题
+  #               重解析一遍：
+  #                 - 两族**结构性一致** → 采用真族答案，照常做 DNSSEC 验签；
+  #                   若只有 A/AAAA 地址内容不同（CDN 按源地址族调度、轮转的
+  #                   正常行为），只计入 cdn_variance，不告警。
+  #                 - 两族**结构性矛盾** → 判定镜像在篡改：rcode 不同、CNAME 链
+  #                   不同、记录类型结构不同、或 RRSIG 存在性不同（代答设备不
+  #                   下发 DNSSEC，这是最稳定的信号）。此时丢弃镜像答案、改用
+  #                   真族答案，并打「⚠️ 疑似中间人」WARNING。
+  #                 - 真族拿不到该名字（该权威只有 IPv4）→ 按 require_rrsig
+  #                            降级放行，并标记 hijacked_path（未验证）。
+  #               本档**不再逐域名打印**"代答族降级放行"告警（已逐条印证过，
+  #               只有判出结构矛盾时才告警），避免日志刷屏。
+  #               注意：两族都被判定为"能提供签名证明"时本档不会触发
+  #               （没有"镜像族"可印证），不会产生双倍查询。
+  #   none        只保可用性：镜像答案直接放行（标记 hijacked_path），
+  #               同样**不打印**上述逐域名告警。不建议。
+  #               统计里能看到 corroborated / mismatch / cdn_variance /
+  #               hijacked_path 四个计数。
+  #
+  # 为什么地址不同不算「不一致」：CDN（GeoDNS）会按客户端所在地址族返回不同
+  #   IP 池，同一域名在两族上拿到不同 A/AAAA 属于正常行为；把"地址集合不等"
+  #   当作篡改证据会持续误报。真正的判据是结构：rcode、CNAME 链、记录类型、
+  #   权威段、RRSIG 存在性。仅改 IP 的篡改在非签名区本来就无法用两族对照
+  #   发现，签名区则由 DNSSEC 验签负责。
+  #
+  # 本机现状（实测，2026-11-28）：IPv4 与 IPv6 的根都能提供完整签名证明，
+  #   故取 family: auto（两族都可用，由根 RTT 与权威可达性决定每一跳）；
+  #   保留 ipv4_verify: corroborate 作为"万一某天某族被判定为镜像"的兜底。
+  ipv4_verify: corroborate
+  # 迭代结果与加密上游结果做一致性交叉验证（已废弃，仅保留兼容）
+  cross_verify: false
+
+cache:
+  enabled: true
+  max_size: 10000           # 最大缓存条目数，超限 LRU 淘汰
+  default_ttl: 1500         # 无 TTL 信息时的缺省基线（秒），不是上限
+  min_ttl: 600              # 缓存 TTL 下限（秒），但**豁免极短 TTL**：
+                            #   ① 完全没有 TTL 信息时 → 作为兜底下限
+                            #   ② 上游 TTL > ttl_floor_threshold → 不足 min_ttl 的抬到 min_ttl
+                            #   ③ 上游 TTL <= ttl_floor_threshold → 完全按权威原值（不抬升）
+  max_ttl: 3600             # 缓存 TTL 上限（秒）：权威 TTL 超过它时向下截断
+  # ---- 非标准扩展：min_ttl 下限（**明确违反 RFC 2181 §5.1**）----
+  # 语义：**只有上游 TTL > 本阈值**的记录，才把不足 min_ttl 的缓存寿命抬到
+  #       min_ttl；TTL <= 本阈值的极短记录完全尊重权威原值。
+  # 为什么豁免极短 TTL：1-5 秒通常是 DDNS / 健康检查 / 动态调度，变化极快，
+  #       强行原地缓存会让客户端拿到过期数据（比"多回源几次"更糟）。
+  # 合规性：RFC 2181 §5.1 规定 TTL 不得增加；BIND 的 min-cache-ttl 同样被官方
+  #       标注为非标准扩展。追求严格合规时把本项设为 0（关闭全部抬升）。
+  # 副作用：抬升后缓存寿命变长，命中时返回给客户端的 TTL（= 缓存剩余寿命）
+  #       也随之变大，客户端会被动延长缓存。
+  ttl_floor_threshold: 5    # 秒；0 = 关闭（纯 RFC 行为：一律 min(上游TTL, max_ttl)）
+  negative_ttl: 60          # 负应答缓存**上限**（秒）：实际取 min(SOA.TTL, SOA.MINIMUM)
+  cleanup_interval: 60      # 过期清理间隔（秒）
+  # ---- 主动预刷新（正应答条目在过期前自动重新解析）----
+  # 开启后：后台用最小堆按「每条目最终 TTL（权威 TTL 经 max_ttl 向下钳制）」动态调度，
+  #         没有固定扫描周期——条目剩余 TTL 降到 advance_ratio 比例时提前重查上游，
+  #         使客户端访问始终命中未过期条目（避免"访问时才发现过期→本次请求等上游"）。
+  #         队列无长度上限、可随时插入；每批处理 batch_size 条，上一批执行完再执行下一批。
+  prefetch:
+    enabled: true            # 主动预刷新正应答条目开关（false=关闭，退回"访问时惰性判过期"）
+    advance_ratio: 0.1       # 提前量比例：0.5=剩余一半 TTL 时预刷新（越大越早刷、上游压力越大）
+    batch_size: 1000         # 每批（每轮）最多处理的条目数；队列本身无限长，按批串行执行
+    concurrency: 50          # 批内并发上游查询上限
+
+# ============================================================
+# 自定义域名映射（白名单功能，类似 Windows hosts 文件）
+#
+# ⚠️ 白名单功能：在此 mappings 中列出的域名将绕过所有过滤规则！
+#    即使有拦截规则（如 ||123.com^ 或 *.123.com），也不会被拦截。
+#
+# 支持两种格式：
+#
+#   格式1（纯域名白名单 - 绕过过滤，正常解析）:
+#     - "123.com"
+#     仅填写域名，不指定 IP。该域名将绕过所有过滤规则，正常通过上游 DNS 解析。
+#     适用于：某些网站被拦截规则误杀导致无法访问时，强制放行。
+#
+#   格式2（自定义 IP 映射 - 直接返回指定 IP）:
+#     - "my.dns 127.0.0.1,192.168.1.1"
+#     域名 + 空格 + IP（多个IP用逗号分隔）。直接返回指定 IP，完全跳过过滤和上游解析。
+#     适用于：内网域名解析、开发测试环境、广告服务器重定向等。
+#
+# 支持 IPv4 和 IPv6
+# 运行时修改此配置会自动热加载，无需重启程序
+# ============================================================
+hosts:
+  enabled: true
+  mappings:
+    # 白名单示例：只写域名，不写 IP，绕过 ||123.com^ 等拦截规则
+    # - "123.com"
+    # - "fe-static.deepseek.com"
+    # - "example.com"
+    # 自定义 IP 示例：
+    # - "my.dns 127.0.0.1,192.168.1.1"
+    # - "router.local 192.168.1.1"
+    # - "ipv6test.local ::1"
+
+# ============================================================
+# 域名过滤规则（AdGuard Home 语法）
+# ============================================================
+filter:
+  enabled: true
+  # 规则文件路径（支持本地文件和远程 URL）
+  rules_files:
+  # 远程规则列表（定时自动更新）
+  rules_urls:
+    # 注释掉的全网收集的adguard拦截规则总和，容易误拦截
+    # 说明：以 # 开头的行就是 YAML 注释，程序不会下载/加载它；
+    #       日志里的「远程:N」只统计下面未注释的条目数量。
+    #- https://gh-proxy.org/https://raw.githubusercontent.com/hululu1068/AdGuard-Rule/main/rule/domain.txt
+    - https://cdn.jsdelivr.net/gh/hululu1068/AdGuard-Rule@main/rule/domain.txt
+    #- https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.txt
+    #- https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt
+  update_interval: 24
+  # 拦截统一返回 NXDOMAIN（2026-10-30）：
+  # 原 block_nxdomain / block_ip 两个配置项已废弃并删除。
+  # 原因：A/AAAA 被重写成 0.0.0.0/:: 会让客户端「连不上」并无限重试
+  # （实测 data.bilibili.com 一次会话被拦 1.8 万次），重试风暴叠加缓存预刷新
+  # 会把纯迭代上游打满，连带其它客户端解析超时。NXDOMAIN 让客户端按
+  # 「域名不存在」处理，直接停止重连。
+
+# ============================================================
+# 请求日志（异步缓冲写入）
+# ============================================================
+logging:
+  enabled: true
+  # 系统日志级别（proxy.log）：DEBUG / INFO / WARNING / ERROR / CRITICAL
+  #   DEBUG = 每条 DNS 查询的迭代跳、缓存命中、上游切换细节全写（实测
+  #           1.5 小时 16MB，还会触发整文件重写裁剪造成磁盘 I/O 尖峰）
+  #   INFO  = 只写启动、上游切换、断网恢复、告警/错误等关键事件（推荐）
+  # 注意：这里只管 proxy.log；下面 detailed 控制的是请求日志 dns_queries.log
+  #   的字段详略，两者独立。
+  level: INFO
+  buffer_size: 500          # 内存缓冲条目数，达到后写入文件并清空
+  flush_interval: 10        # 定时刷新间隔（秒）
+  log_dir: logs
+  log_file: dns_queries.log
+  detailed: true
+  max_log_size_mb: 10      # 日志文件最大大小（MB），超限自动裁剪保留后半部分
+
+# ============================================================
+# TLS/SSL 配置（加密连接参数）
+# ============================================================
+tls:
+  # Encrypted Client Hello（加密客户端问候）
+  # 防止 SNI 明文泄露导致的域名嗅探和干扰
+  # 注意：需要 OpenSSL 4.0+ 才能真正启用 ECH
+  ech_enabled: false
+  # 密码套件（默认安全配置）
+  ciphers: HIGH:!aNULL:!kRSA:!PSK:!SRP:!MD5:!RC4
+  # OpenSSL 4.0 DLL 路径（用于上游 ECH 连接）
+  # 下载: https://github.com/TaurusTLS-Developers/OpenSSL-Distribution/releases/tag/v4.0.0
+  # 解压后将 libssl-4-x64.dll 和 libcrypto-4-x64.dll 所在目录填在这里
+  # 支持正斜杠和反斜杠两种格式:
+  #   Windows: "D:/dns/openssl4" 或 'D:\dns\openssl4' 或 "D:\\dns\\openssl4"
+  #   Linux:   "/usr/local/openssl4"
+  openssl4_dll_path: "openssl-4.0.0-Windows-x64"
+  # 留空则尝试使用 certifi（推荐）: pip install certifi(默认安装了)
+  ca_path: ''
+
+  # ============================================================
+  # ECH 配置（每台上游服务器）
+  # 支持 3 种格式:
+  #   1. Base64 编码的 ECHConfigList（静态配置）
+  #      "dns.alidns.com": "AFj+DQAAAC..."
+  #   2. DNS 查询 URL（自动查询此上游的 HTTPS 记录）
+  #      "dns.cloudflare.com": "https://dns.alidns.com/dns-query"
+  #   3. hostname+DNS 查询（查询指定 hostname 的 HTTPS 记录）
+  #      "dns.cloudflare.com": "cloudflare-ech.com+https://cloudflare-ech.com/dns-query"
+  # ============================================================
+  ech:
+    # Cloudflare DNS 的 ECH 配置：查询 cloudflare-ech.com 的 HTTPS 记录
+    dns.cloudflare.com: cloudflare-ech.com+https://cloudflare-ech.com/dns-query
+    1dot1dot1dot1.cloudflare-dns.com: 
+      cloudflare-ech.com+https://cloudflare-ech.com/dns-query
+
+# ============================================================
+# 网络连通性监控（自动恢复上游服务器连接）
+# 多IP/多网关场景下，IP/网关变更后自动检测并恢复
+# ============================================================
+network_monitor:
+  enabled: true
+  # 原生 ICMP 探测（true=进程内发包，false=回退系统 ping 命令）。
+  #   true：Windows 走 iphlpapi!IcmpSendEcho（普通用户权限即可，不需要
+  #         Npcap/管理员），Linux 走 raw socket（需要 root 或 CAP_NET_RAW）。
+  #         0.5s 一次的网关心跳不再 fork ping.exe，也就不会出现
+  #         「每 0.5 秒一个新进程 / 无控制台时闪一个黑窗」的问题。
+  #   false：完全回到旧的 ping.exe 解析路径（调试/兼容用）。
+  # 无论 true/false，遇到本环境不支持都会自动回退到系统 ping，断网判定
+  # 语义保持不变。
+  native_ping: true
+  # 网关检测间隔（秒）。原 0.05s（20 次/秒）过于激进：Windows 上一次
+  # ping 子进程的启动+回包本身就常超过 50ms，相邻两次探测互相排队，
+  # 丢包率被算虚（实测 v4gw=8/10 下一轮直接 0/10），于是误判
+  # 「网关丢包 100% / 外网不可达」→ set_network_down(True) → 所有 DNS
+  # 查询 1-6ms 返回 SERVFAIL（游戏/浏览器同时卡死）。
+  # 0.5s 仍能秒级发现真断网，又不会自己制造丢包。
+  ping_interval: 0.5
+  external_interval: 15     # 外网 ping/DNS 探测间隔（秒）
+  # ping_timeout 同时用于：① ICMP 探活（ping 子进程超时）② plain DNS 探活
+  # （深度诊断时向 bootstrap DNS 发真实查询的超时）。原来 0.085s 是照
+  # ping_interval 取的，但明文 DNS 查询 85ms 内答不出来很正常，会被误判成
+  # 「plain DNS 也失败 → 网络中断」并 set_network_down 暂停全部解析。
+  # 调到 0.5s：ICMP 与明文 DNS 探活都够用，且不会明显拖慢监控循环。
+  ping_timeout: 0.5
+  # ICMP ping 检测目标（IPv4 + IPv6 双栈）
+  ping_targets_v4:
+    - 223.5.5.5
+    - 114.114.114.114
+  ping_targets_v6:
+    - 2400:3200::1
+    - 2400:da00::6666
+  dns_probe_domains:
+    - www.baidu.com
+    - www.qq.com
+  failure_threshold: 3
+  # 退出降级需要连续成功检测次数
+  recovery_check_count: 2
+  # ============================================================
+  # Destination Unreachable 快速断网检测
+  # 当光猫仍在运行但光纤已断开时，光猫会对外网 ping 回复 ICMP
+  # type=3 (Destination Unreachable)。启用此选项后，收到来自网关
+  # 的 Destination Unreachable 立即判定为 WAN 断连，跳过滑动窗口等待。
+  # ============================================================
+  detect_destination_unreachable: true
+  # 认为是断网的 ICMP 不可达代码（0=Network Unreachable, 1=Host Unreachable）
+  unreachable_codes: [0, 1]
+
+  # ============================================================
+  # ARP 防护（检测并修复因 ARP 投毒/IP 冲突导致的网络中断）
+  # 当 ping 检测失败但本地网卡配置正常时:
+  #   1. 检测本机 ARP 表是否被 MITM 篡改（对比网关 MAC 预期值）
+  #   2. 爆发 GARP 广播强制刷新路由器 ARP 表
+  #   3. 检测 IP 冲突并自动修复
+  #   4. 两阶段 IP 切换抗持续 ARP 中毒
+  # 支持多网关/多网卡场景。支持 Windows / Linux。
+  # ============================================================
+  arp_protection:
+    enabled: true                  # ARP 防护总开关
+    # 手动指定网关（自动探测的高优先级替代）
+    # 格式: "网关IP,网关MAC,VLAN_ID" (英文逗号隔开), 留空则自动探测
+    # VLAN_ID 默认为空（无 VLAN/VXLAN）；vxlan_enabled=true 时解释为 VXLAN VNI
+    # 多组: "IP1,MAC1,VLAN1,IP2,MAC2,VLAN2" (交替逗号隔开), 适配多网关场景
+    # 例如: "192.168.1.1,00-11-22-33-44-55,12"    IP+MAC+VLAN 12
+    #       "192.168.1.1,00-11-22-33-44-55,"       IP+MAC, 无 VLAN
+    #       "192.168.1.1,,"                        仅 IP, MAC/VLAN 自动
+    #       多组: "192.168.1.1,aa-bb,10,10.0.0.1,cc-dd,20"
+    # 注意: 只填 IP 不填 MAC, 自动探测 MAC; 都留空则完全自动探测
+    vxlan_enabled: false           # false=VLAN(802.1Q), true=VXLAN(VNI)
+    gateway: ''
+
+  # ============================================================
+  # NDP 防护（IPv6 版 ARP 防护 — 邻居发现协议欺骗防护）
+  # 当 ping 检测失败但本地网卡正常时，检测 IPv6 NDP 缓存是否被投毒，
+  # 发送 Unsolicited NA 刷新路由器邻居表，设静态 NDP 条目防篡改。
+  #
+  # 覆盖攻击面（RFC 3756）:
+  #   T1  NA 欺骗       — 常驻嗅探实时基线比对
+  #   T2  NS 欺骗       — 主动 NS 探测验证网关真实性
+  #   T3  RA 欺骗       — 非信任 MAC 源发 RA 即告警（源 MAC 自动学习）
+  #   T4  DAD DoS       — 追踪 DAD NS 重复地址检测
+  #   T5  NUD 失败      — 窗口内 NS 重传超阈值告警
+  #   T6  Redirect 欺骗 — 非信任源 Redirect 丢弃
+  #   T7  NDP 泛洪      — 邻居表增长率超限检测
+  #   T8  Replay 攻击   — 静态 NDP 条目终局防御
+  #   T9  Rogue DHCPv6  — Event 驱动嗅探检测
+  # 5 个常驻 Worker，Event 驱动，不用就冻结。
+  # 需要安装 Npcap 以使用 scapy 发包（否则降级为 ping 等效方案）。
+  # ============================================================
+  ndp_protection:
+    enabled: false                 # 默认关闭，未检测到 IPv6 时自动关闭
+    # 手动指定 IPv6 网关（自动探测的高优先级替代）
+    # 格式: "网关IPv6,网关MAC,VLAN_ID" (英文逗号隔开), 留空则自动探测
+    # VLAN_ID 默认为空（无 VLAN/VXLAN）；vxlan_enabled=true 时解释为 VXLAN VNI
+    # IPv6 与 MAC 的区分: MAC 为 6 组 2 位十六进制数 (xx:xx:xx:xx:xx:xx)
+    #                      IPv6 含 :: 或超过 2 个冒号
+    # 示例:
+    #   "2001:db8::1,00-11-22-33-44-55,100"      指定 IPv6 + MAC + VLAN 100
+    #   "2001:db8::1,00-11-22-33-44-55,"         指定 IPv6 + MAC, 无 VLAN
+    #   "2001:db8::1,,"                           指定 IPv6, MAC/VLAN 自动探测
+    #   "fe80::1,aa-bb,10,2001:db8::1,cc-dd,20"  多组（3 元素交替格式）
+    vxlan_enabled: false           # false=VLAN(802.1Q), true=VXLAN(VNI)
+    gateway_ipv6: ''
+    # NUD 检测窗口（毫秒），内网 <1ms，默认 80
+    # 窗口内追踪对网关的 NS 重传次数，超过 nud_threshold 则触发告警（T5）
+    nud_window_ms: 80
+    # NUD 失败阈值：窗口内 NS 重传超过此数则告警，默认 3
+    nud_threshold: 3
+    # 基线 MAC 学习确认时间（毫秒），默认 1
+    # 首次捕获到网关 NA 后等待此时间确认 MAC 稳定，再写入静态 NDP 条目
+    baseline_learn_ms: 1
+    # 主动 NS 探测：构造 NS 查询验证网关真实性，检测 T2 NS 欺骗攻击
+    # 有 scapy 时必启用
+    send_ns_probe: true
+
+  # ============================================================
+  # DNS 响应验证（多上游一致性 + 统计异常检测）
+  # 检测加密 DNS 响应是否被投毒或篡改。
+  # 原理：
+  #   1. 多上游交叉一致性 — 对同一 DNS 查询，比较多个独立加密上游的响应指纹
+  #   2. 统计异常检测 — RTT/响应大小/TTL 的基线偏差分析
+  # ============================================================
+  response_verification:
+    # 多上游交叉一致性验证
+    consistency:
+      enabled: true              # 总开关
+      min_responses: 2           # 最少需要几个响应才做一致性校验
+      consistency_window_ms: 800 # 首响应后等待其他响应的窗口（毫秒）
+      # 后台验证最多查询的上游数（随机抽样，减少连接数暴涨）
+      max_background_servers: 5
+
+    # 统计异常检测（RTT/大小/TTL 基线）
+    anomaly_detection:
+      enabled: true              # 总开关
+      learning_samples: 1000      # 基线学习阶段的样本数
+      z_score_threshold: 20.0     # z-score 超过此值视为异常
+
+
+
+# ============================================================
+# 性能与资源优化
+# ============================================================
+performance:
+  parallel_timeout: 2.0     # 并行查询超时（秒）
+  max_concurrent: 1000      # 最大并发查询数（受 Windows 句柄数限制，需注册表调整 HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Ancillary Function Driver for Winsock\Parameters\MaxUserPort，默认 16384，建议 ≥30000）
+  max_concurrent_per_ip: 50 # 单 IP 最大并发查询数（127.0.0.1 和 ::1 除外）
+  # 迭代上游「同时在飞的单台 UDP 查询」上限（16-1024，默认 128）。
+  # 迭代查询走原生 asyncio 数据报端点，不经过 task_pool 的优先级闸门，
+  # 并发完全由这个值约束：超出的查询排队等待。
+  #   * 调小（如 32-64）：上游压力最小，但浏览器并发多时排队变长；
+  #   * 调大（如 256-512）：单次解析更快，但根/TLD 权威有 RRL 限速，
+  #     并发过高会出现「迭代解析连续全部失败」并波及其它客户端。
+  # 实测纯迭代 + 浏览器并发场景 128 是较稳的折中。
+  iterative_max_inflight: 128
+  connection_pool_size: 1000 # 连接池大小（同时打开的上游连接数，每个 TCP 连接消耗 2-3 个句柄）
+  memory_limit_mb: 640      # 内存软限制（MB）；比 768 略低，让 optimizer 更早介入峰值
+  cpu_core_limit: 2         # CPU 核心限制（0=自动=总核心数-1；手动设置如 4 表示只使用编号最大的 4 个核）
+  # 说明：该值同时是「阻塞任务共享池」的线程数（1:1，不再 ×2），也是进程 CPU
+  #   亲和性绑定的核数（绑定到编号最大的 N 个核）。DNS 迭代查询 / NDP / ARP
+  #   的阻塞调用共用这个池；想更省资源就把它调小。
+  monitor_interval: 10      # 资源监控间隔（秒）；10s 才能及时抓住启动后/清缓存时的内存峰值
+  aggressive_gc: true       # 低负载时主动 GC
+  gc_interval: 60           # GC 触发间隔（秒）
+  # ============================================================
+  # 进程优先级（Windows: SetPriorityClass / Linux: nice）
+  #
+  #   idle         最低（nice 19）—— 只在系统空闲时跑，DNS 响应会变慢
+  #   below_normal 次低（nice 10）—— 推荐：全屏游戏在前台时完全不抢时间片
+  #   normal       普通（nice 0）  —— 默认行为，会与游戏争抢 CPU
+  #   above_normal 次高（nice -5）
+  #   high         高（nice -10）—— 不建议，可能拖慢前台程序
+  #   none         不改动，继承启动者（如从管理员终端启动就是 normal）
+  #
+  # 说明：本进程的 asyncio 线程、线程池、以及它 fork 的子进程都会继承这个
+  #   优先级。它不影响 CPU 亲和性（那是 performance.cpu_core_limit 管的）。
+  #   注意：修改后需要重启进程才生效（热加载只覆盖 filter/cache/hosts 等段）。
+  # ============================================================
+  priority: below_normal
+  # ============================================================
+  # QPS 限速（每秒请求数上限，0=无限制）
+  # 所有客户端（含 localhost）共同遵守
+  # ============================================================
+  doh_qps_limit: 1000       # 本地DoH 每秒最多处理 1000 个请求
+  dot_qps_limit: 500        # 本地DoT 每秒最多处理 500 个请求
+  doq_qps_limit: 500        # 本地DoQ 每秒最多处理 500 个请求
+  # ============================================================
+  # 连接数上限（防止恶意客户端耗尽连接池）
+  # ============================================================
+  dot_max_connections: 200  # 本地DoT 最大并发 TCP 连接数
+  doq_max_connections: 100  # 本地DoQ 最大 QUIC 连接数
+  # 本地DoH 最大并发客户端 TCP 连接数（HTTP/1.1 每连接串行复用，
+  # HTTP/2 每连接可承载多路请求；HTTP/3 走 QUIC/UDP，不受此项限制）。
+  # 注意与 max_concurrent 的区别：max_concurrent 限制「同时在处理的查询数」，
+  # 本项限制「客户端连接数」，防的是大量空连接/慢连接耗尽文件句柄。
+  doh_max_connections: 200
