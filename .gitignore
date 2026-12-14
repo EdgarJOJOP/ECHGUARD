@@ -13,3 +13,8 @@ __pycache__/
 dist/
 dist-linux/
 build/
+
+# Release assets (upload to GitHub Releases, not the repository)
+/ECHGUARD-*.7z
+/echguard-*.deb
+/echguard-linux-*.tar.gz
