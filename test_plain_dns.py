@@ -4244,6 +4244,13 @@ async def run_part_o() -> bool:
     _up_on = bool((_raw.get("upstream") or {}).get("enabled", True))
     _it_cfg = _raw.get("iterative") or {}
     _it_on = bool(_it_cfg.get("enabled", False))
+    # 2026-12 上游 config.yaml 的 upstream.dnssec.mode 默认是 ad_check（不是
+    # 旧测试写死的 strict）；按实际配置校验解析结果，避免测试与发布配置漂移。
+    _expect_dnssec_mode = str(
+        ((_raw.get("upstream") or {}).get("dnssec") or {}).get("mode", "strict")
+    ).strip().lower()
+    if _expect_dnssec_mode not in ("ad_check", "strict"):
+        _expect_dnssec_mode = "strict"
     check("O1 关键配置解析值符合 config.yaml",
           cfg.upstream_enabled is _up_on
           and cfg.plain_dns_iterative_enabled is _it_on
@@ -4256,7 +4263,7 @@ async def run_part_o() -> bool:
           and cfg.plain_dns_iterative_qname_minimization is True
           and cfg.plain_dns_iterative_strict_dnssec is True
           and cfg.dnssec_enabled is True
-          and cfg.dnssec_mode == "strict"
+          and cfg.dnssec_mode == _expect_dnssec_mode
           and cfg.dnssec_drop_bogus is True
           and cfg.dnssec_require_rrsig is False
           and cfg.doh_enabled is True and cfg.doh_port == 443
@@ -4303,18 +4310,21 @@ async def run_part_o() -> bool:
 
         v_default = _variant()
         v_off = _variant(enabled=False)
-        v_ad = _variant(mode="ad_check")
+        # 用与当前配置相反的合法 mode 才能证明覆盖真正生效；当前配置是
+        # ad_check（2026-12 上游默认），所以覆盖用例用 strict。
+        _override_mode = "strict" if cfg.dnssec_mode == "ad_check" else "ad_check"
+        v_strict = _variant(mode=_override_mode)
         v_req = _variant(require=True)
         check("O3 IterativeResolver 继承 upstream.dnssec.enabled/mode/"
               "require_rrsig（含覆盖）",
-              v_default.enabled is True and v_default.mode == "strict"
-              and v_default.require_rrsig is False
+              v_default.enabled is True and v_default.mode == cfg.dnssec_mode
+              and v_default.require_rrsig is cfg.dnssec_require_rrsig
               and v_off.enabled is False
-              and v_ad.mode == "ad_check"
+              and v_strict.mode == _override_mode
               and v_req.require_rrsig is True,
               "default=%s/%s/%s off=%s ad=%s req=%s"
               % (v_default.enabled, v_default.mode, v_default.require_rrsig,
-                 v_off.enabled, v_ad.mode, v_req.require_rrsig))
+                 v_off.enabled, v_strict.mode, v_req.require_rrsig))
     finally:
         pds.has_global_ipv6, pds.probe_ipv6_path = old_has6, old_probe6
 

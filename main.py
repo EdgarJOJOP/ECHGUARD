@@ -22,6 +22,7 @@ ECHGUARD - 安全 DNS 加密代理
 import os
 import sys
 import gc
+import hashlib
 import asyncio
 import signal
 import logging
@@ -44,11 +45,19 @@ import dns.flags
 # APP_DIR 是 exe 所在目录（config.yaml、logs、自动生成的 certs 在这里）；
 # RESOURCE_DIR 是内置资源目录（rules/、assets/ 在单文件模式下位于临时解包目录）。
 from runtime_paths import APP_DIR, RESOURCE_DIR, launch_argv, resolve_resource_path
-from cert_bootstrap import ensure_certificates_for_config
+from cert_bootstrap import (
+    ensure_certificates_for_config,
+    configured_certificate_pairs,
+    sync_trust_store,
+)
 
 PROJECT_ROOT = RESOURCE_DIR
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+#: 长期运行时每隔多久复查一次本地证书（距到期不足
+#: cert_bootstrap.RENEW_BEFORE_DAYS 天会在此时自动续期并清理旧根证书）。
+CERT_MAINTENANCE_INTERVAL = 6 * 3600
 
 
 # ----- DNS 响应排序工具（放在 import 之前，供各 server 模块循环导入使用）-----
@@ -58,6 +67,7 @@ from dns_utils import (
     sort_dns_response_wire,
     make_block_response,
 )
+from server_binding import format_url_host, resolve_bind_targets
 
 from config import Config, ConfigError
 from cache import DNSCache
@@ -515,6 +525,7 @@ class DNSProxyApp:
         self._ntp_calibrate_task: Optional[asyncio.Task] = None  # NTP 定时校准
         self._ntp_init_task: Optional[asyncio.Task] = None  # 启动时的异步 NTP 校时任务
         self._bootstrap_init_task: Optional[asyncio.Task] = None  # 启动时的异步 bootstrap DNS 任务
+        self._certificate_maintenance_task: Optional[asyncio.Task] = None
         self._running = False
         self.network_monitor: Optional[NetworkMonitor] = None  # 网络连通性监控
 
@@ -1272,17 +1283,93 @@ class DNSProxyApp:
             except Exception as e:
                 logger.debug("NTP 定时校准异常: %s", e)
 
-    def _ensure_local_certificates(self):
-        """启动本地加密服务前检查/自动生成本地 TLS 证书。
+    @staticmethod
+    def _read_certificate_file(cert_path):
+        """读取证书文件字节指纹（用于判断本次是否发生了续期/重建）。"""
+        try:
+            return hashlib.sha256(Path(cert_path).read_bytes()).hexdigest()
+        except OSError:
+            return ""
+
+    async def _ensure_local_certificates(self, *, restart_if_changed: bool = False):
+        """检查/自动生成/续期本地 TLS 证书，并同步系统根证书存储。
 
         证书不随可执行文件打包，固定写入 APP_DIR/certs；生成失败只记录错误，
         DoH/DoT/DoQ 会按各自逻辑拒绝在缺少证书时启动，不会降级为明文。
+
+        顺序：先确保证书文件（含 SAN/提前续期检查），再把当前 ECHGUARD 自签
+        证书导入系统根存储并清理旧证书，最后如检测到文件指纹变化且监听已在
+        运行，则重启本地加密 DNS 监听加载新证书。证书生成与根存储 API 可能
+        阻塞，放到工作线程执行，避免卡住已运行服务的事件循环。
         """
         logger = logging.getLogger("echguard.app")
+        pairs = configured_certificate_pairs(self.config)
+        before = {str(cert): self._read_certificate_file(cert) for cert, _ in pairs}
         try:
-            ensure_certificates_for_config(self.config)
+            await asyncio.to_thread(ensure_certificates_for_config, self.config)
         except Exception as e:
             logger.error("本地 TLS 证书自动生成失败: %s", e)
+
+        # 只有成功读到且由 ECHGUARD 生成的证书才会进入根存储；用户自备证书
+        # 不自动信任（collect_active_certificates 内检查生成标记）。
+        try:
+            trust_result = await asyncio.to_thread(
+                sync_trust_store, [str(cert) for cert, _ in pairs]
+            )
+            if trust_result.skipped_reason:
+                logger.info("本地证书根存储同步: %s", trust_result.summary())
+            elif trust_result.errors:
+                logger.warning(
+                    "本地证书根存储同步未完全成功（%s）: %s；%s",
+                    trust_result.summary(), "; ".join(trust_result.errors),
+                    ", ".join(trust_result.stores),
+                )
+            else:
+                logger.info(
+                    "本地证书根存储同步成功（%s）: %s",
+                    trust_result.summary(), ", ".join(trust_result.stores),
+                )
+        except Exception as e:
+            logger.warning("本地证书根存储同步异常: %s", e)
+
+        changed = any(
+            before.get(str(cert), "") != self._read_certificate_file(cert)
+            for cert, _ in pairs
+        )
+        if changed and restart_if_changed and self._running:
+            await self._restart_local_encrypted_servers()
+        return changed
+
+    async def _restart_local_encrypted_servers(self):
+        """本地证书续期后重启监听，让新证书立即生效（系统根存储已先更新）。"""
+        logger = logging.getLogger("echguard.app")
+        logger.info("检测到本地 TLS 证书已续期，重启本地加密 DNS 监听以加载新证书...")
+        for name, server, enabled in (
+            ("DoH", self.doh_server, self.config.doh_enabled),
+            ("DoT", self.local_dot_server, self.config.local_dot_enabled),
+            ("DoQ", self.local_doq_server, self.config.local_doq_enabled),
+        ):
+            if not (enabled and server):
+                continue
+            try:
+                await server.restart()
+                logger.info("  %s 监听已用新证书重启", name)
+            except Exception as e:
+                logger.error("  %s 监听使用新证书重启失败: %s", name, e)
+
+    async def _certificate_maintenance_loop(self):
+        """长期运行时定期检查证书到期/续期并清理根存储中的旧证书。"""
+        logger = logging.getLogger("echguard.app")
+        while self._running:
+            try:
+                await asyncio.sleep(CERT_MAINTENANCE_INTERVAL)
+                if not self._running:
+                    break
+                await self._ensure_local_certificates(restart_if_changed=True)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.warning("本地证书定期维护异常: %s", e)
 
     async def start(self):
         """启动所有服务"""
@@ -1294,7 +1381,7 @@ class DNSProxyApp:
             await self._filter_reload_task
 
         # 证书位于可执行文件旁的 certs/，首次启动自动生成。
-        self._ensure_local_certificates()
+        await self._ensure_local_certificates()
 
         # 启动 DoH 服务器（IPv4 + IPv6）
         if self.config.doh_enabled:
@@ -1336,6 +1423,7 @@ class DNSProxyApp:
         # 不会生效——任务根本不存在。
         self._cache_prefetch_task = asyncio.create_task(self._cache_prefetch_loop())
         self._ntp_calibrate_task = asyncio.create_task(self._ntp_calibrate_loop())
+        self._certificate_maintenance_task = asyncio.create_task(self._certificate_maintenance_loop())
         logger.info("  - NTP 定时校准: 每 %d 秒", DRIFT_SAMPLE_INTERVAL)
 
         # 启动过滤规则定时更新（如果配置了远程 URL）
@@ -1367,13 +1455,19 @@ class DNSProxyApp:
         # 启动后再次 GC
         gc.collect()
         logger.info("  - 启动后内存: %.0f MB", self._get_memory_mb())
-        # 监听地址按协议族合并成一行，避免 IPv4/IPv6 各打一条（日志更紧凑）
-        _doh_host = self.config.doh_host if self.config.doh_host != "0.0.0.0" else "127.0.0.1"  # nosec B104
-        _doh_urls = [f"https://{_doh_host}:{self.config.doh_port}{self.config.doh_path}"]
-        if self.config.doh_ipv6_enabled:
-            _doh_urls.append(
-                f"https://[{self.config.doh_ipv6_host}]:{self.config.doh_ipv6_port}{self.config.doh_path}"
-            )
+        # 监听地址按协议族合并成一行；显示实际解析出的 IPv4/IPv6 目标。
+        # host 为域名时两个族显示同一个域名及各自地址，避免旧日志把 IPv6
+        # 错误地固定显示成 [::1]。
+        _doh_urls = []
+        if self.doh_server and self.doh_server._frontend:
+            for target in self.doh_server._frontend.bind_targets:
+                _doh_urls.append(
+                    f"https://{format_url_host(target.display_host)}:{target.port}"
+                    f"{self.config.doh_path} [{target.family} {target.address}]"
+                )
+        if not _doh_urls:
+            _doh_host = self.config.doh_host if self.config.doh_host != "0.0.0.0" else "127.0.0.1"  # nosec B104
+            _doh_urls = [f"https://{format_url_host(_doh_host)}:{self.config.doh_port}{self.config.doh_path}"]
         logger.info("  - DoH 服务器: %s", " | ".join(_doh_urls))
         if self.config.local_dot_enabled:
             logger.info("  - DoT 服务器: tls://%s:%d (域名=%s)",
@@ -1463,13 +1557,14 @@ class DNSProxyApp:
         # 取消后台任务
         for task in [self._config_reload_task, self._cache_cleanup_task,
                      self._cache_prefetch_task, self._ntp_calibrate_task,
-                     self._filter_reload_task]:
+                     self._filter_reload_task, self._certificate_maintenance_task]:
             if task:
                 task.cancel()
                 try:
                     await task
                 except asyncio.CancelledError:
                     pass
+        self._certificate_maintenance_task = None
         # 停止过滤规则自动更新
         if self.filter_engine:
             await self.filter_engine.stop_auto_update()
@@ -1542,7 +1637,7 @@ class DNSProxyApp:
     async def start_local_servers(self):
         """网络恢复时重新启动所有本地加密 DNS 服务"""
         logger = logging.getLogger("echguard.app")
-        self._ensure_local_certificates()
+        await self._ensure_local_certificates()
         if self.doh_server and self.config.doh_enabled:
             try:
                 await self.doh_server.start()

@@ -5,7 +5,7 @@
 #   bash packaging/linux/build_linux.sh
 # 可选环境变量：
 #   PYTHON=python3.12       指定构建用 Python
-#   VERSION=1.0.1           包版本
+#   VERSION=1.0.2           包版本
 #   NUITKA_LTO=yes|no       是否启用 LTO（默认 yes）
 #   JOBS=4                  并行编译数（默认 CPU-1）
 #   OUT_DIR=dist-linux      输出目录
@@ -16,7 +16,7 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-VERSION="${VERSION:-1.0.1}"
+VERSION="${VERSION:-1.0.2}"
 PYTHON="${PYTHON:-python3}"
 OUT_DIR="${OUT_DIR:-${ROOT_DIR}/dist-linux}"
 NUITKA_LTO="${NUITKA_LTO:-yes}"

@@ -8,10 +8,20 @@
 # ============================================================
 
 server:
+  # 本地 TLS 证书由 cert_bootstrap 自动生成/续期（到期前 30 天换新，运行中每 6
+  # 小时复查一次）。证书生成或续期后会同步到系统“受信任的根证书颁发机构”：
+  # Windows 管理员写入计算机 Root，普通权限写入当前用户 Root；Linux 需要 root
+  # 及 ca-certificates / ca-trust。只自动信任 ECHGUARD 自己生成的证书；配置
+  # cert_path 指向的第三方/企业自备证书不会自动加入根存储。同步时清理旧的
+  # ECHGUARD 自签证书（含旧版 1.0.1）；Windows 计算机存储里的旧证书需管理员
+  # 启动时清理。证书 SAN 会自动包含下面 doh/dot/doq 的 host、ipv6.host、domain。
   # 本地 DoH 服务（HTTPS 加密 DNS）
   doh:
     enabled: true
-    host: 127.0.0.1              # IPv4 监听地址
+    # 监听地址：可写 IP（如 127.0.0.1）或域名（如 hosts 同时映射到 127.0.0.1
+    # 与 ::1 的 dns.y57.top）。写域名时，其 A/AAAA 解析结果分别用于 IPv4/IPv6
+    # 监听（与 ipv6.host 去重），并自动加入证书 SAN；IPv6 栈同样使用该域名。
+    host: 127.0.0.1
     port: 443                  # DoH 端口
     path: /dns-query
     cert_path: certs/localhost.crt
@@ -47,9 +57,9 @@ server:
   # 本地 DoT 服务（DNS over TLS，RFC 7858）
   dot:
     enabled: false               # 默认关闭，设为 true 开启
-    host: 127.0.0.1             # IPv4 监听地址
+    host: 127.0.0.1             # 监听地址；可写域名（A/AAAA 分别应用到 IPv4/IPv6）
     port: 853                   # 标准 DoT 端口
-    domain: ''                  # 服务器域名（SNI），留空则使用证书 CN
+    domain: ''                  # 服务器域名/SNI，留空用 host；非空自动加入证书 SAN
     cert_path: certs/localhost.crt
     key_path: certs/localhost.key
     ipv6:
@@ -60,9 +70,9 @@ server:
   # 本地 DoQ 服务（DNS over QUIC，RFC 9250）
   doq:
     enabled: false               # 默认关闭，设为 true 开启
-    host: 127.0.0.1             # IPv4 监听地址
+    host: 127.0.0.1             # 监听地址；可写域名（A/AAAA 分别应用到 IPv4/IPv6）
     port: 853                   # 标准 DoQ 端口
-    domain: ''                  # 服务器域名（SNI），留空则使用证书 CN
+    domain: ''                  # 服务器域名/SNI，留空用 host；非空自动加入证书 SAN
     cert_path: certs/localhost.crt
     key_path: certs/localhost.key
     ipv6:

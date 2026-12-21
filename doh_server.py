@@ -93,6 +93,12 @@ from dns_utils import (
     set_response_id,
     parse_query_message,
 )
+from server_binding import (
+    BindTarget,
+    format_url_host,
+    is_loopback_address,
+    resolve_bind_targets,
+)
 
 logger = logging.getLogger("echguard.doh-server")
 
@@ -262,6 +268,8 @@ class DoHFrontend:
         # 只有对应地址族的 QUIC 监听真的起来，才在 TCP 响应里发 Alt-Svc；
         # 否则浏览器会去连一个不存在的 UDP 端口，白白多一次失败。
         self._h3_listeners: Dict[str, int] = {}
+        # 最近一次解析出的监听目标（用于启动日志与 DoHServer 的地址族提示）。
+        self.bind_targets: List[BindTarget] = []
 
     # ==================== 生命周期 ====================
 
@@ -294,29 +302,46 @@ class DoHFrontend:
             follow_redirects=False,
         )
 
-        targets: List[Tuple[str, int, str]] = [(self.host, self.port, "IPv4")]
-        if self.ipv6_enabled:
-            targets.append((self.ipv6_host, self.ipv6_port, "IPv6"))
+        # 按地址族显式解析 host：域名同时解析到 A/AAAA 时，IPv4 与 IPv6
+        # 各绑一次、去重，避免旧实现“域名已占用 ::1 → 独立 IPv6 监听
+        # EADDRINUSE → _h3_listeners 缺 IPv6”的问题。见 server_binding.py。
+        targets: List[BindTarget] = await resolve_bind_targets(
+            asyncio.get_running_loop(), self.host, self.port,
+            self.ipv6_enabled, self.ipv6_host, self.ipv6_port,
+        )
+        if not targets:
+            await self.stop()
+            raise OSError("DoH 前端没有可用的监听地址（检查 server.doh.host 与 ipv6.*）")
+        self.bind_targets = targets
 
         listening: List[str] = []
-        for host, port, label in targets:
+        last_error: Optional[OSError] = None
+        for target in targets:
             try:
                 server = await asyncio.start_server(
                     self._handle_client,
-                    host,
-                    port,
+                    host=target.address,
+                    port=target.port,
                     ssl=ssl_context,
                     ssl_handshake_timeout=10.0,
                     backlog=256,
                 )
             except OSError as e:
-                if label == "IPv4":
-                    await self.stop()
-                    raise
-                logger.warning("DoH 前端 %s 监听失败（跳过）: %s", label, e)
+                last_error = e
+                logger.warning(
+                    "DoH 前端 %s 监听失败（跳过）: %s:%d（%s，来源 %s）: %s",
+                    target.family, format_url_host(target.display_host),
+                    target.port, target.address, target.source, e,
+                )
                 continue
             self._servers.append(server)
-            listening.append(f"https://{self._display_host(host, label)}:{port}{self.doh_path}")
+            listening.append(
+                f"https://{format_url_host(target.display_host)}:{target.port}"
+                f"{self.doh_path} [{target.family} {target.address}]"
+            )
+        if not self._servers:
+            await self.stop()
+            raise OSError("DoH 前端所有 IPv4/IPv6 监听均失败: %s" % last_error) from last_error
         # 合并成一行（原来每个地址族各打一条，加上 HTTP/3 一次启动要刷 4-5 行）
         if listening:
             logger.info(
@@ -384,7 +409,7 @@ class DoHFrontend:
             pass
         return ctx
 
-    async def _start_h3(self, targets: List[Tuple[str, int, str]]):
+    async def _start_h3(self, targets: List[BindTarget]):
         """启动 HTTP/3（QUIC/UDP）监听；任何失败都只降级不抛出"""
         if not HAS_AIOQUIC:
             logger.warning("HTTP/3 已启用但 aioquic 不可用，自动降级到 h2/h1.1")
@@ -405,7 +430,8 @@ class DoHFrontend:
 
         h3_listening: List[str] = []
         h3_retry = False
-        for host, port, label in targets:
+        for target in targets:
+            host, port, label = target.address, target.port, target.family
             # 地址验证（Retry）：监听非回环地址时强制开启，阻断伪造源 IP 的
             # UDP 反射放大（未验证地址的客户端只会收到一个 Retry 包，
             # 拿不到证书链，也就无法用本服务放大流量）。
@@ -430,7 +456,8 @@ class DoHFrontend:
             self._quic_servers.append(server)
             self._h3_listeners[label] = port
             h3_listening.append(
-                f"https://{self._display_host(host, label)}:{port}{self.doh_path}"
+                f"https://{format_url_host(target.display_host)}:{port}"
+                f"{self.doh_path} [{label} {host}]"
             )
             h3_retry = h3_retry or need_retry
         if h3_listening:
@@ -448,11 +475,9 @@ class DoHFrontend:
         回环地址不可能被伪造源地址用于反射放大，关掉 Retry 可省一个 RTT；
         通配地址（0.0.0.0 / ::）与任何具体网卡地址都视为对外暴露。
         """
-        if host in ("localhost", "::1"):
+        if str(host).lower() == "localhost":
             return False
-        if host.startswith("127."):
-            return False
-        return True
+        return not is_loopback_address(str(host))
 
     # Alt-Svc 的 ma（RFC 7838，单位秒）。与阿里/Cloudflare 的 DoH 一致取 86400。
     ALT_SVC_MAX_AGE = 86400
@@ -469,7 +494,9 @@ class DoHFrontend:
         """
         if not self.protocols.http3 or not self._h3_listeners:
             return None
-        family = "IPv6" if local_ip and ":" in local_ip else "IPv4"
+        family = "IPv4"
+        if local_ip and ":" in local_ip and not local_ip.lower().startswith("::ffff:"):
+            family = "IPv6"
         port = self._h3_listeners.get(family)
         if port is None:
             return None
@@ -1742,10 +1769,15 @@ class DoHServer:
                 return web.Response(status=400, text="无效的 DNS 查询")
 
             question = query.question[0]
-            qname = str(question.name).rstrip(".")
+            qname_full = str(question.name)
+            qname = qname_full.rstrip(".")
             qtype = QTYPE_NAMES.get(question.rdtype, str(question.rdtype))
             # 缓存键含 DO/CD 维度：不同 DNSSEC 需求的查询不应互相命中
-            cache_key = self._make_cache_key(question, query)
+            # 直接复用 qname_full，避免 _make_cache_key 里再次 str(Name)。
+            do_bit = bool(query.edns >= 0 and (query.ednsflags & 0x8000))
+            cd_bit = bool(query.flags & 0x0010)
+            cache_key = (qname_full.lower(), question.rdtype, question.rdclass,
+                         do_bit, cd_bit)
 
             # 0. 检查自定义 hosts 映射（最高优先级）
             custom_ips = self.filter_engine.get_custom_hosts_ips(qname)
@@ -2058,16 +2090,15 @@ class DoHServer:
 
         # 监听在非回环地址时给出明确提示：HTTP/3 已自动强制 Retry 地址验证，
         # 但仍建议确认是否真的需要对外暴露（内部明文站点只绑 127.0.0.1）。
-        bindings = [(self.host, "IPv4")]
-        if self.ipv6_enabled:
-            bindings.append((self.ipv6_host, "IPv6"))
-        for _host, _label in bindings:
-            if _host in ("127.0.0.1", "::1", "localhost") or _host.startswith("127."):
+        # 用实际绑定到的 IP 判断是否回环；host 是域名（例如 hosts 把 dns.example
+        # 指向 127.0.0.1/::1）时不能按字面量当成公网地址误报警告。
+        for target in self._frontend.bind_targets:
+            if is_loopback_address(target.address):
                 continue
             logger.warning(
-                "DoH %s 监听在非回环地址 %s：HTTP/3(QUIC) 已强制启用地址验证(Retry) "
+                "DoH %s 监听在非回环地址 %s（%s）：HTTP/3(QUIC) 已强制启用地址验证(Retry) "
                 "以防 UDP 反射放大；如无对外提供服务需求，建议改回 127.0.0.1/::1",
-                _label, _host,
+                target.family, target.display_host, target.address,
             )
 
         logger.info(

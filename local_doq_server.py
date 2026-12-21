@@ -41,6 +41,7 @@ from dns_utils import (
     set_response_id,
     parse_query_message,
 )
+from server_binding import format_url_host, resolve_bind_targets
 
 logger = logging.getLogger("echguard.local-doq")
 
@@ -354,6 +355,9 @@ class LocalDoQServer:
         self._transport_v6: Optional[asyncio.DatagramTransport] = None
         self._protocol_v4: Optional[_DoQUdpProtocol] = None
         self._protocol_v6: Optional[_DoQUdpProtocol] = None
+        # 可能一个地址族解析出多个地址（host 域名多条 A/AAAA），统一保存在这里。
+        self._transports: list = []
+        self.bind_targets = []
         self._quic_config: Optional[QuicConfiguration] = None
         self._concurrency_semaphore = asyncio.Semaphore(config.max_concurrent)
         self._cleanup_task: Optional[asyncio.Task] = None
@@ -480,44 +484,52 @@ class LocalDoQServer:
             return
 
         loop = asyncio.get_running_loop()
-
-        # IPv4 UDP 监听
+        # 与 DoH/DoT 共用同一套解析：host 是域名时同时应用到 IPv4 和 IPv6，
+        # 并与 ipv6.host 去重；每个地址只建一个 UDP endpoint。
         try:
-            self._protocol_v4 = _DoQUdpProtocol(self, self._quic_config, self._max_doq_connections)
-            self._transport_v4, _ = await loop.create_datagram_endpoint(
-                lambda: self._protocol_v4,
-                local_addr=(self.host, self.port),
-                family=socket.AF_INET,
-            )
-            logger.info(
-                "本地 DoQ [IPv4] quic://%s:%d (域名: %s)",
-                self.host if self.host != "0.0.0.0" else "127.0.0.1",  # nosec B104 - display formatting, not binding
-                self.port,
-                self.domain or "未设置",
+            targets = await resolve_bind_targets(
+                loop, self.host, self.port,
+                self.ipv6_enabled, self.ipv6_host, self.ipv6_port,
             )
         except OSError as e:
-            logger.error("DoQ [IPv4] 启动失败: %s", e)
+            logger.error("DoQ 监听地址解析失败: %s", e)
+            # 交给下方“全失败”分支复位状态，保持旧有的重试语义。
+            targets = []
+        self.bind_targets = targets
 
-        # IPv6 UDP 监听（可选）
-        if self.ipv6_enabled:
+        last_error: Optional[OSError] = None
+        for target in targets:
+            protocol = _DoQUdpProtocol(self, self._quic_config, self._max_doq_connections)
             try:
-                self._protocol_v6 = _DoQUdpProtocol(self, self._quic_config, self._max_doq_connections)
-                self._transport_v6, _ = await loop.create_datagram_endpoint(
-                    lambda: self._protocol_v6,
-                    local_addr=(self.ipv6_host, self.ipv6_port),
-                    family=socket.AF_INET6,
-                )
-                logger.info(
-                    "本地 DoQ [IPv6] quic://[%s]:%d (域名: %s)",
-                    self.ipv6_host, self.ipv6_port, self.domain or "未设置",
+                transport, _ = await loop.create_datagram_endpoint(
+                    lambda protocol=protocol: protocol,
+                    local_addr=(target.address, target.port),
+                    family=socket.AF_INET6 if target.family == "IPv6" else socket.AF_INET,
                 )
             except OSError as e:
-                logger.warning("DoQ [IPv6] 启动失败（跳过）: %s", e)
+                last_error = e
+                logger.warning(
+                    "DoQ [%s] %s:%d（%s，来源 %s）启动失败（跳过）: %s",
+                    target.family, format_url_host(target.display_host),
+                    target.port, target.address, target.source, e,
+                )
+                continue
+            self._transports.append((target.family, transport, protocol))
+            if target.family == "IPv4" and self._transport_v4 is None:
+                self._transport_v4, self._protocol_v4 = transport, protocol
+            elif target.family == "IPv6" and self._transport_v6 is None:
+                self._transport_v6, self._protocol_v6 = transport, protocol
+            logger.info(
+                "本地 DoQ [%s] quic://%s:%d (地址: %s, 域名: %s)",
+                target.family, format_url_host(target.display_host),
+                target.port, target.address, self.domain or "未设置",
+            )
 
         # 启动连接清理任务
         self._cleanup_task = asyncio.create_task(self._cleanup_loop())
-        if self._transport_v4 is None and self._transport_v6 is None:
-            logger.error("本地 DoQ 未能监听任何地址（IPv4/IPv6 全部失败），服务不可用")
+        if not self._transports:
+            logger.error("本地 DoQ 未能监听任何地址（IPv4/IPv6 全部失败），服务不可用: %s",
+                         last_error or "没有可用的监听目标")
             # 全失败时把清理任务收回并复位，否则幂等检查会认为「已在运行」，
             # 后续网络恢复再也起不来。
             self._cleanup_task.cancel()
@@ -537,12 +549,12 @@ class LocalDoQServer:
                 pass
             self._cleanup_task = None
 
-        for transport in (self._transport_v4, self._transport_v6):
-            if transport:
-                try:
-                    transport.close()
-                except Exception as e:
-                    logger.debug("DoQ 传输关闭异常: %s", e)
+        for _family, transport, _protocol in self._transports:
+            try:
+                transport.close()
+            except Exception as e:
+                logger.debug("DoQ 传输关闭异常: %s", e)
+        self._transports.clear()
         self._transport_v4 = None
         self._transport_v6 = None
         self._protocol_v4 = None
@@ -550,15 +562,18 @@ class LocalDoQServer:
         self._quic_config = None
         logger.info("本地 DoQ 服务器已停止")
 
+    async def restart(self):
+        """重启 DoQ 服务器（证书续期/网络恢复后重新创建 UDP endpoint）。"""
+        await self.stop()
+        await self.start()
+
     async def _cleanup_loop(self):
         """定期清理已关闭的 QUIC 连接（IP 限速条目由 PerIPRateLimiter 管理）"""
         while True:
             try:
                 await asyncio.sleep(30)
-                if self._protocol_v4:
-                    self._protocol_v4.cleanup_stale_connections()
-                if self._protocol_v6:
-                    self._protocol_v6.cleanup_stale_connections()
+                for _family, _transport, protocol in self._transports:
+                    protocol.cleanup_stale_connections()
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -588,10 +603,15 @@ class LocalDoQServer:
                 return None
 
             question = query.question[0]
-            qname = str(question.name).rstrip(".")
+            qname_full = str(question.name)
+            qname = qname_full.rstrip(".")
             qtype_name = QTYPE_NAMES.get(question.rdtype, str(question.rdtype))
             # 缓存键含 DO/CD 维度：不同 DNSSEC 需求的查询不应互相命中
-            cache_key = self._make_cache_key(question, query)
+            # 复用 qname_full，避免 _make_cache_key 内再次 str(question.name)。
+            do_bit = bool(query.edns >= 0 and (query.ednsflags & 0x8000))
+            cd_bit = bool(query.flags & 0x0010)
+            cache_key = (qname_full.lower(), question.rdtype, question.rdclass,
+                         do_bit, cd_bit)
 
             # 0. 自定义 hosts 映射
             custom_ips = self.filter_engine.get_custom_hosts_ips(qname)

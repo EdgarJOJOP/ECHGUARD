@@ -41,7 +41,8 @@ from dns_utils import (
     make_block_response,
     set_response_id,
     enable_tcp_nodelay,
-    parse_query_fields,
+    parse_query_fields_text,
+    rdtype_to_text,
 )
 
 from config import Config, DEFAULT_ROOT_SERVERS
@@ -754,7 +755,8 @@ class PlainDNSServer:
             # 轻量解析：只取 header/question/OPT（实测 ~20µs；完整
             # dns.message.from_wire 约 55µs）。缓存命中路径完全不需要 Message，
             # 只有要构造响应或走上游的分支才惰性解析完整查询。
-            fields = parse_query_fields(data)
+            # 缓存命中只把 qname 当字符串用，这里直接取零 Name 的解析结果。
+            fields = parse_query_fields_text(data)
 
             _q_cache = []
 
@@ -775,22 +777,21 @@ class PlainDNSServer:
                     return response.to_wire()
                 question = query.question[0]
                 qid = query.id
-                qname_obj = question.name
+                qname_text = str(question.name)
                 rdtype = question.rdtype
                 rdclass = question.rdclass
                 do_bit = bool(query.edns >= 0 and (query.ednsflags & dns.flags.DO))
                 cd_bit = bool(query.flags & dns.flags.CD)
             else:
                 qid = fields.qid
-                qname_obj = fields.qname
+                qname_text = fields.qname_text
                 rdtype = fields.rdtype
                 rdclass = fields.rdclass
                 do_bit = fields.do_bit
                 cd_bit = fields.cd_bit
 
-            qname_text = str(qname_obj)
             qname = qname_text.rstrip(".")
-            qtype_str = dns.rdatatype.to_text(rdtype)
+            qtype_str = rdtype_to_text(rdtype)
             # 缓存键含 DO/CD 维度：不同 DNSSEC 需求的查询不应互相命中。
             # name 用规范化小写字符串（不是 dns.name.Name）：Name 的 __hash__ /
             # __eq__ 走 Python 层 fullcompare，一次命中查找要付 1 次哈希 + 2 次
@@ -803,6 +804,7 @@ class PlainDNSServer:
             custom_ips = self.filter_engine.get_custom_hosts_ips(qname)
             if custom_ips:
                 response = dns.message.make_response(_query())
+                qname_obj = response.question[0].name
                 matched = False
                 for ip, ip_rdtype in custom_ips:
                     if rdtype == dns.rdatatype.A and ip_rdtype == dns.rdatatype.AAAA:
@@ -854,7 +856,7 @@ class PlainDNSServer:
                     # 看起来像缓存完全没生效）。这里改用 (name, type, class)，
                     # 让 DO/CD 不同的查询共享同一条拦截缓存。
                     # 规则放宽后由 _sweep_cache_after_filter_load 按 blocked 标记清理。
-                    _block_key = (str(qname_obj).lower(), rdtype, rdclass)
+                    _block_key = (qname_text.lower(), rdtype, rdclass)
                     # **先查缓存**（2026-10-30，关键修复）：
                     # 拦截结果原本会写进缓存，但 `cache.get` 在过滤分支**之后**，
                     # 被拦域名在这个分支就 return 了 —— 缓存永远读不到。
@@ -4417,4 +4419,3 @@ class IterativeResolver:
             logger.debug("迭代解析异常: %s", e)
             self._stats["fail"] += 1
             return None
-

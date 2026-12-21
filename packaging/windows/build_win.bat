@@ -64,8 +64,8 @@ echo [3/4] Nuitka onefile build:
     --windows-console-mode=force ^
     --windows-icon-from-ico=assets/ECHGUARD.ico ^
     --product-name=ECHGUARD ^
-    --product-version=1.0.1 ^
-    --file-version=1.0.1 ^
+    --product-version=1.0.2 ^
+    --file-version=1.0.2 ^
     --output-dir=dist ^
     --output-filename=ECHGUARD.exe ^
     main.py

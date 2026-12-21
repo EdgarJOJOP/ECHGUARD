@@ -41,6 +41,7 @@ from dns_utils import (
     enable_tcp_nodelay,
     parse_query_message,
 )
+from server_binding import format_url_host, resolve_bind_targets
 
 logger = logging.getLogger("echguard.local-dot")
 
@@ -76,8 +77,8 @@ class LocalDoTServer:
         self.ipv6_host = config.local_dot_ipv6_host
         self.ipv6_port = config.local_dot_ipv6_port
 
-        self._server_v4: Optional[asyncio.AbstractServer] = None
-        self._server_v6: Optional[asyncio.AbstractServer] = None
+        self._servers: List[asyncio.AbstractServer] = []
+        self.bind_targets = []
         self._ssl_context: Optional[ssl.SSLContext] = None
         self._concurrency_semaphore = asyncio.Semaphore(config.max_concurrent)
 
@@ -171,7 +172,7 @@ class LocalDoTServer:
 
         # 幂等：网络恢复回调（start_local_servers）每次成功都会调用 start()，
         # 重复执行会重复 bind / 覆盖 server 对象，旧监听没人 close。
-        if self._server_v4 is not None or self._server_v6 is not None:
+        if self._servers:
             logger.debug("本地 DoT 服务器已在运行，忽略重复 start()")
             return
 
@@ -181,50 +182,49 @@ class LocalDoTServer:
             return
 
         loop = asyncio.get_running_loop()
-
-        # IPv4 监听
+        # host 为域名时按 A/AAAA 解析：IPv4 与 IPv6 使用同一域名和同一份
+        # 证书（SAN 已包含 host/domain），并显式去重，避免重复绑定。
         try:
-            self._server_v4 = await asyncio.start_server(
-                self._handle_client,
-                host=self.host,
-                port=self.port,
-                ssl=self._ssl_context,
-                family=socket.AF_INET,
-                reuse_address=True,
-                backlog=128,
-            )
-            logger.info(
-                "本地 DoT [IPv4] tls://%s:%d (域名: %s)",
-                self.host if self.host != "0.0.0.0" else "127.0.0.1",  # nosec B104 - display formatting, not binding
-                self.port,
-                self.domain or "未设置",
+            targets = await resolve_bind_targets(
+                loop, self.host, self.port,
+                self.ipv6_enabled, self.ipv6_host, self.ipv6_port,
             )
         except OSError as e:
-            logger.error("DoT [IPv4] 启动失败: %s", e)
+            logger.error("DoT 监听地址解析失败: %s", e)
+            return
+        self.bind_targets = targets
 
-        # IPv6 监听（可选）
-        if self.ipv6_enabled:
+        last_error: Optional[OSError] = None
+        for target in targets:
             try:
-                self._server_v6 = await asyncio.start_server(
+                server = await asyncio.start_server(
                     self._handle_client,
-                    host=self.ipv6_host,
-                    port=self.ipv6_port,
+                    host=target.address,
+                    port=target.port,
                     ssl=self._ssl_context,
-                    family=socket.AF_INET6,
                     reuse_address=True,
                     backlog=128,
                 )
-                logger.info(
-                    "本地 DoT [IPv6] tls://[%s]:%d (域名: %s)",
-                    self.ipv6_host, self.ipv6_port, self.domain or "未设置",
-                )
             except OSError as e:
-                logger.warning("DoT [IPv6] 启动失败（跳过）: %s", e)
+                last_error = e
+                logger.warning(
+                    "DoT [%s] %s:%d（%s，来源 %s）启动失败（跳过）: %s",
+                    target.family, format_url_host(target.display_host),
+                    target.port, target.address, target.source, e,
+                )
+                continue
+            self._servers.append(server)
+            logger.info(
+                "本地 DoT [%s] tls://%s:%d (地址: %s, 域名: %s)",
+                target.family, format_url_host(target.display_host),
+                target.port, target.address, self.domain or "未设置",
+            )
 
         # 启动单 IP 限速清理任务（空任务，仅保持接口兼容）
         self._ip_semaphore_task = asyncio.create_task(self._cleanup_stale_per_ip_semaphores())
-        if self._server_v4 is None and self._server_v6 is None:
-            logger.error("本地 DoT 未能监听任何地址（IPv4/IPv6 全部失败），服务不可用")
+        if not self._servers:
+            logger.error("本地 DoT 未能监听任何地址（IPv4/IPv6 全部失败），服务不可用: %s",
+                         last_error or "没有可用的监听目标")
 
     async def stop(self):
         """停止 DoT 服务器"""
@@ -236,15 +236,13 @@ class LocalDoTServer:
                 pass
             self._ip_semaphore_task = None
 
-        for server in (self._server_v4, self._server_v6):
-            if server:
+        for server in self._servers:
+            try:
                 server.close()
-                try:
-                    await server.wait_closed()
-                except Exception as e:
-                    logger.debug("DoT 服务器等待关闭异常: %s", e)
-        self._server_v4 = None
-        self._server_v6 = None
+                await server.wait_closed()
+            except Exception as e:
+                logger.debug("DoT 服务器等待关闭异常: %s", e)
+        self._servers.clear()
         logger.info("本地 DoT 服务器已停止")
 
     async def restart(self):
@@ -362,10 +360,15 @@ class LocalDoTServer:
                 return response.to_wire()
 
             question = query.question[0]
-            qname = str(question.name).rstrip(".")
+            qname_full = str(question.name)
+            qname = qname_full.rstrip(".")
             qtype_name = QTYPE_NAMES.get(question.rdtype, str(question.rdtype))
             # 缓存键含 DO/CD 维度：不同 DNSSEC 需求的查询不应互相命中
-            cache_key = self._make_cache_key(question, query)
+            # 复用 qname_full，避免 _make_cache_key 内再次 str(question.name)。
+            do_bit = bool(query.edns >= 0 and (query.ednsflags & 0x8000))
+            cd_bit = bool(query.flags & 0x0010)
+            cache_key = (qname_full.lower(), question.rdtype, question.rdclass,
+                         do_bit, cd_bit)
 
             # 0. 自定义 hosts 映射
             custom_ips = self.filter_engine.get_custom_hosts_ips(qname)

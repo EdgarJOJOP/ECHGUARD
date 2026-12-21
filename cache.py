@@ -406,21 +406,28 @@ class DNSCache:
         写好），前端只需 ``set_response_id()`` 回填查询 ID 即可发送。
         未命中 / 已过期返回 None；hits/misses 统计与 get() 完全一致
         （两者是同一缓存的两种取用形式，调用方按场景任选其一）。
+
+        性能（2026-12）：本方法没有任何 await 点，整个函数体在 asyncio 单线程
+        事件循环里天然原子执行——查询协程不会在 get/move_to_end/统计之间被
+        其它协程或缓存清理任务穿插。因此不再获取 self._lock：旧实现每次命中
+        都多付一次 asyncio.Lock 的 acquire/release 与协程让出机会（实测约
+        0.5-1µs/查询），而所有 set/discard/rebuild 同样在事件循环线程中修改
+        容器，不存在线程级并行。不要在本方法内加入 await；若未来需要锁外
+        等待，必须重新加锁/改用快照。
         """
-        async with self._lock:
-            entry = self._cache.get(key)
-            if entry is None:
-                self._stats["misses"] += 1
-                return None
+        entry = self._cache.get(key)
+        if entry is None:
+            self._stats["misses"] += 1
+            return None
 
-            if entry.is_expired():
-                del self._cache[key]
-                self._stats["misses"] += 1
-                return None
+        if entry.is_expired():
+            del self._cache[key]
+            self._stats["misses"] += 1
+            return None
 
-            self._cache.move_to_end(key)
-            entry._hit_count += 1
-            self._stats["hits"] += 1
+        self._cache.move_to_end(key)
+        entry._hit_count += 1
+        self._stats["hits"] += 1
         return entry.get_cached_wire()
 
     async def set(
