@@ -41,6 +41,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import warnings
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -51,6 +52,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePublicKey
+from cryptography.utils import CryptographyDeprecationWarning
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from server_binding import (
@@ -498,6 +500,21 @@ def is_echguard_generated(cert_obj: x509.Certificate) -> bool:
         return False
 
 
+def _load_root_store_certificate(der: bytes) -> x509.Certificate:
+    """解析根存储条目，只供 ECHGUARD 自签证书清理流程判断归属。
+
+    Windows 自带的一些旧第三方根证书使用非正序列号，cryptography 在解析
+    这类证书时会发出 CryptographyDeprecationWarning，未来版本会直接抛错。
+    这些条目不是 ECHGUARD 生成的证书，也不需要被清理，但若在启动同步时逐个
+    解析，就会把第三方证书的升级告警混进 ECHGUARD 日志（外观上像是本次
+    自动生成证书有问题）。这里仅在该清理扫描的局部范围忽略这条弃用告警；
+    其他告警、解析异常以及后续的归属判断都不受影响。
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", CryptographyDeprecationWarning)
+        return x509.load_der_x509_certificate(der)
+
+
 # ============================================================================
 # 系统受信任根证书存储同步（Windows crypt32 / Linux CA 锚点）
 # ============================================================================
@@ -778,7 +795,9 @@ def _sync_windows(active: List[_ActiveCert]) -> TrustSyncResult:
             stale_fps: List[str] = []
             for der in existing:
                 try:
-                    cert_obj = x509.load_der_x509_certificate(der)
+                    # 只读扫描根存储：第三方旧根可能有非正序列号，解析告警
+                    # 不代表 ECHGUARD 刚生成的证书有问题；详见 helper 注释。
+                    cert_obj = _load_root_store_certificate(der)
                 except Exception:
                     continue
                 if not is_echguard_generated(cert_obj):

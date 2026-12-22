@@ -1683,13 +1683,14 @@ async def main_async(config_path: Optional[str] = None):
     except Exception as e:
         logger.debug("子进程窗口补丁安装失败: %s", e)
 
-    # 记录 PYTHONMALLOC 分配器状态（用户设置 PYTHONMALLOC=mimalloc 时验证生效）
+    # 记录 PYTHONMALLOC 请求。环境变量只表示启动请求，不能证明实际分配器：
+    # 构建不支持所请求的分配器时 CPython 会回退（例如 unavailable mimalloc → pymalloc）。
+    # 实际验证必须读 sys._debugmallocstats()/符号，不能只看这个环境变量。
     _pymalloc = os.environ.get("PYTHONMALLOC", "")
     if _pymalloc:
-        logger.info("PYTHONMALLOC=%s — 内存分配器: %s", _pymalloc,
-                     "mimalloc" if "mimalloc" in _pymalloc.lower() else _pymalloc)
+        logger.info("PYTHONMALLOC=%s（启动请求，不代表实际分配器）", _pymalloc)
     else:
-        logger.info("PYTHONMALLOC 未设置 (使用默认 pymalloc)")
+        logger.info("PYTHONMALLOC 未设置（实际分配器取决于发行构建和平台）")
 
     app = DNSProxyApp(config_path)
 

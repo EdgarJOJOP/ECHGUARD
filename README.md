@@ -145,7 +145,35 @@ win记得安装360杀毒(https://sd.360.cn/ )比360安全管家管用。
 
 Windows 打包后带系统托盘：控制台窗口最小化后自动隐藏到托盘；右键托盘图标可选“打开窗口”“开机自启动”（勾选/取消，写入当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，值名 `ECHGUARD`，命令为当前运行的程序）和“退出”。托盘启动失败不会影响 DNS 服务；设置环境变量 `ECHGUARD_DISABLE_TRAY=1` 可禁用托盘。
 
-## 4.1 安装 Nuitka
+## 4.1 可选内存加固：mimalloc secure
+
+ECHGUARD 默认使用打包时所用 CPython 解释器内嵌的分配器。`PYTHONMALLOC=mimalloc` 只能选择 CPython 已经编译好的 mimalloc，**不等于 mimalloc secure**；secure 是编译 mimalloc 时的 `MI_SECURE` 选项，不能在 `main.py`、`PYTHONMALLOC` 或 Nuitka 打包参数中临时打开。CPython 3.13 捆绑的 mimalloc 默认 `MI_SECURE=0`；在 Windows x64、Anaconda Python 3.13.17 上设置 `PYTHONMALLOC=mimalloc` 并用 `MIMALLOC_VERBOSE=1` 检查时，实际输出为 `mimalloc: secure level: 0`。
+
+如果优先考虑堆加固而不是吞吐，可自行重建一个启用 secure 的 CPython 3.13+，再让 Nuitka 使用这个解释器：
+
+1. 获取与目标版本一致的 CPython 3.13 源码，并按官方文档准备原生工具链：Windows 用 MSVC Build Tools；Debian/Ubuntu 用 gcc 等。
+2. 编译 CPython 时定义 `MI_SECURE=4`（CPython 3.13 自带的 mimalloc 2.1.2 中，上游的 `MI_SECURE=ON` 对应 level 4）：
+   - Linux：在 CPython 源码目录中把该定义加入 CFLAGS 后，执行该版本正常的 `./configure --with-mimalloc`、`make`、`make install`，例如先执行 `export CFLAGS="-DMI_SECURE=4 ${CFLAGS:-}"`。
+   - Windows：在 CPython 的 `PCbuild\pythoncore.vcxproj` 中，为编译 `Objects\obmalloc.c` 的 `pythoncore` 工程加入预处理器定义 `MI_SECURE=4`，再按 CPython 文档用 MSVC 构建 Release。
+   - 这些编译选项必须作用在 **CPython 本体** 上。Nuitka 的 `--zig` 只编译 Nuitka 生成的 C 代码，不会重新编译 `python313.dll` 里的 mimalloc。
+3. 确认使用的是新解释器（示例需在不会自动提权、且接受环境变量的普通终端里执行）：
+   ```bat
+   set "PYTHONMALLOC=mimalloc"
+   set "MIMALLOC_VERBOSE=1"
+   C:\python-secure\python.exe -c "print('ok')"
+   ```
+   ```bash
+   PYTHONMALLOC=mimalloc MIMALLOC_VERBOSE=1 /opt/python-secure/bin/python3 -c "print('ok')"
+   ```
+   标准错误输出中应看到 `mimalloc: secure level: 4`。只看到 `PYTHONMALLOC=mimalloc` 或启动日志中的 `mimalloc` 不足以确认 secure 生效；Windows 官方安装包和本机 Anaconda 预编译 Python 默认不是 secure。
+4. 用这个 secure 解释器安装 `requirements.txt` 和 Nuitka，然后按 4.3 / 4.4 节打包，并确保打包解释器仍是它：
+   - Windows：在运行 `packaging\windows\build_win.bat` 前设置 `set "PY=C:\python-secure\python.exe"`。
+   - Linux：先删除旧的 `.build-venv`，再设置 `PYTHON=/opt/python-secure/bin/python3` 运行 `bash packaging/linux/build_linux.sh`（脚本会用 `PYTHON` 创建 `.build-venv`）。
+5. 在测试机以普通（非管理员）终端设置 `MIMALLOC_VERBOSE=1` 和 `ECHGUARD_NO_ELEVATE=1` 启动一次发布包，确认标准错误仍显示 `mimalloc: secure level: 4`，验证后移除这两个环境变量。仅检查构建机环境变量不等于验证了发布包。
+
+注意：mimalloc secure 是分配器层面的加固，能增加堆溢出、重复释放等利用难度，但不能让所有 Python、C、C++ 和第三方库的代码达到 Rust 的安全保证，也不保证内存漏洞消失。2026-12-22 本机同一 CPython 3.13.17 的受控缓存基准中，`MI_SECURE=4` 相比同构建的默认 mimalloc，命中吞吐中位数下降约 12.54%，丢弃 Message 后的 RSS 上升约 6.63%；是否值得开启由部署方按安全需求决定。本仓库默认不开启，也不随发布包附带 secure 版 Python。
+
+## 4.2 安装 Nuitka
 
 Windows（Python 3.13 上 Nuitka 不再允许 `--mingw64`，下面使用 `--zig`；也可安装 MSVC Build Tools 后改用 `--msvc=latest`）：
 
@@ -162,7 +190,9 @@ sudo apt-get install -y python3 python3-venv python3-pip build-essential patchel
 
 Nuitka 与 `requirements.txt` 由下面的 `packaging/linux/build_linux.sh` 自动安装到项目内的 `.build-venv`，不需要全局 `pip install`（新版 Ubuntu 的 `externally-managed-environment` 限制也不会影响脚本）。
 
-## 4.2 Windows 打包命令
+Zig 不是 Python 编译器：它不能直接把 `.py` 文件编译成 exe，只提供 Zig 语言、C/C++ 编译和链接能力。这里由 Nuitka 解析并编译 Python、生成 C 代码，再由 Zig 编译这些 C 代码；Windows 命令中的 `--zig` 已经是把 Zig 用作 C 后端，不需要（也不能）用它替换 Nuitka 本身。
+
+## 4.3 Windows 打包命令
 
 在项目目录执行（Python 路径与 Zig 路径按实际安装位置调整；如果 `zig` 已在 PATH 中可省略 `set "CC=..."`）：
 
@@ -178,8 +208,8 @@ set "NUITKA_CACHE_DIR=%CD%\.nuitka-cache"
     --windows-console-mode=force ^
     --windows-icon-from-ico=assets/ECHGUARD.ico ^
     --product-name=ECHGUARD ^
-    --product-version=1.0.2 ^
-    --file-version=1.0.2 ^
+    --product-version=1.0.3 ^
+    --file-version=1.0.3 ^
     --output-dir=dist ^
     --output-filename=ECHGUARD.exe ^
     main.py
@@ -193,7 +223,7 @@ packaging\windows\build_win.bat
 
 说明：`--onefile` 把 Python 依赖、规则、图标打进单个可执行文件；`config.yaml` 不打包进 exe，必须和 exe 放在同一目录，`logs` 由程序运行时创建，`certs` 由程序首次启动时在 exe 旁自动生成。安装 `zstandard`（`nuitka[onefile]` 已包含）后 Nuitka 会压缩单文件，产物更小、启动解压更快。`--windows-console-mode=force` 保留控制台窗口，才能最小化到托盘。Python 3.13 + Zig 0.16/0.17 下实测 `--lto=yes` 会在 `lld-link` 阶段报未定义符号，因此 Windows 命令使用 `--lto=auto`（对 Zig 实际不启用 LTO）；如果已安装 MSVC Build Tools，可把 `--zig` 换成 `--msvc=latest` 并用 `--lto=yes` 获得链接时优化。仓库未包含 `openssl-4.0.0-Windows-x64` 目录；如启用 ECH 需要自行下载 OpenSSL 4.0 x64，在打包命令中加 `--include-data-dir=openssl-4.0.0-Windows-x64=openssl-4.0.0-Windows-x64`，并把 `config.yaml` 的 `tls.openssl4_dll_path` 改成相对路径 `openssl-4.0.0-Windows-x64`（程序会在 exe 目录或解包资源目录中查找）。测试或受限环境中可设置 `ECHGUARD_NO_ELEVATE=1` 跳过自动提权（低端口与 ARP 防护可能不可用）。
 
-## 4.3 Debian / Ubuntu（Linux）打包命令
+## 4.4 Debian / Ubuntu（Linux）打包命令
 
 在 Debian 或 Ubuntu 上执行（脚本会创建 `.build-venv`、安装 `requirements.txt` 与 Nuitka、编译并生成 `.deb` 与 `.tar.gz`）：
 
