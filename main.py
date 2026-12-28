@@ -210,7 +210,6 @@ def setup_logging(log_dir: str = "logs", max_log_size_mb: int = 100,
     # 降低第三方库的日志级别
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
-    logging.getLogger("aiohttp").setLevel(logging.WARNING)
     logging.getLogger("urllib3").setLevel(logging.WARNING)
     # aioquic 在 QUIC 证书/握手失败时会由其内部 "quic" logger 直接打 WARNING
     #（例如 "Error: 298, reason: hostname ... doesn't match ..." —— 298 即 TLS

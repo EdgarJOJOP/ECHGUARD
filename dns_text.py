@@ -1,6 +1,6 @@
 import asyncio
-import aiohttp
 import ssl
+import httpx
 import dns.message
 import dns.rdatatype
 import base64
@@ -11,21 +11,31 @@ class DoHWireFormatResolver:
     """
     遵循 RFC 8484 的 DNS-over-HTTPS 解析器（wire format）
     一次调用同时获取 A 和 AAAA 记录
+
+    1.0.4 起使用 httpx（aiohttp 已从依赖中移除）。本文件只是独立的命令行
+    调试工具，不是主程序的导入依赖。
     """
 
     def __init__(self, doh_url: str, ssl_context: ssl.SSLContext | bool | None = None):
         self.doh_url = doh_url.rstrip('/')
         self.ssl_context = ssl_context
-        self._session: aiohttp.ClientSession | None = None
+        self._client: httpx.AsyncClient | None = None
 
-    async def _get_session(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
-            connector = aiohttp.TCPConnector(ssl=self.ssl_context)
-            self._session = aiohttp.ClientSession(
-                connector=connector,
-                timeout=aiohttp.ClientTimeout(total=10)
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            # aiohttp 的 ssl=None 表示默认校验；httpx 的 verify 只接受
+            # bool 或 SSLContext，这里做一次等价转换。
+            if self.ssl_context is None:
+                verify: ssl.SSLContext | bool = True
+            else:
+                verify = self.ssl_context
+            self._client = httpx.AsyncClient(
+                verify=verify,
+                timeout=httpx.Timeout(10.0),
+                trust_env=False,
+                follow_redirects=False,
             )
-        return self._session
+        return self._client
 
     async def _resolve_single(self, domain: str, rdtype: int) -> List[str]:
         """
@@ -38,12 +48,12 @@ class DoHWireFormatResolver:
             "Content-Type": "application/dns-message",
             "Accept": "application/dns-message",
         }
-        session = await self._get_session()
-        async with session.post(self.doh_url, data=wire_data, headers=headers) as resp:
-            if resp.status != 200:
-                raise RuntimeError(f"DoH {dns.rdatatype.to_text(rdtype)} 查询失败，HTTP {resp.status}")
-            response_wire = await resp.read()
-            response = dns.message.from_wire(response_wire)
+        client = self._get_client()
+        resp = await client.post(self.doh_url, content=wire_data, headers=headers)
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"DoH {dns.rdatatype.to_text(rdtype)} 查询失败，HTTP {resp.status_code}")
+        response = dns.message.from_wire(resp.content)
 
         ips = []
         for answer in response.answer:
@@ -73,8 +83,8 @@ class DoHWireFormatResolver:
         return ips
 
     async def close(self):
-        if self._session and not self._session.closed:
-            await self._session.close()
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
 
 
 async def main():

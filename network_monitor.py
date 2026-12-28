@@ -1198,7 +1198,7 @@ class NetworkMonitor:
         """
         [DEPRECATED - 无调用者，实际恢复流程由 _recover_worker_loop 承担] 网络恢复后的自动恢复操作：
         1. 等待短暂延迟，让网络栈完全初始化（Windows 网卡重新启用后需要时间）
-        2. 重置所有解析器的持久连接（关闭失效的 aiohttp 会话等）
+        2. 重置所有解析器的持久连接（关闭失效的 HTTP 客户端连接等）
         3. 重新启用所有上游服务器（包括 bootstrap）
         4. 刷新所有上游域名 → IP 的 bootstrap 缓存
         5. 重置降级状态
@@ -1211,7 +1211,7 @@ class NetworkMonitor:
             logger.info("  等待网络栈稳定 (0.5s)...")
             await asyncio.sleep(0.5)
 
-            # 1. 重置所有持久连接（关闭失效的 aiohttp 会话、QUIC 配置等）
+            # 1. 重置所有持久连接（关闭失效的 httpx 连接、QUIC 配置等）
             #    这是解决"网卡禁用/启用后上游持续失败"的关键步骤
             logger.info("  正在重置所有解析器的持久连接...")
             await self.resolver_manager.reset_all_connections()

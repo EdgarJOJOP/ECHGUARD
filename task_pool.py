@@ -10,7 +10,7 @@ API，物理上无法协程化）、**日志文件裁剪**（大量文件 IO）�
   - 迭代 DNS 查询（``create_datagram_endpoint``，见 plain_dns_server）
   - NTP 查询（``_query_ntp_server_async``，见 ntp_sync）
   - bootstrap 解析（``loop.sock_sendto/sock_recvfrom``，见 resolvers/plain.py）
-  - 本地 DoH / 53 / DoT / DoQ 服务端与加密上游（aiohttp / asyncio streams / aioquic）
+  - 本地 DoH / 53 / DoT / DoQ 服务端与加密上游（httpx / 自研 HTTP/TLS 协议层 / asyncio streams / aioquic）
 
 因此这里把阻塞任务分三类通道：
 

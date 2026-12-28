@@ -11,7 +11,6 @@ DNS 缓存模块
 import time
 import asyncio
 import copy
-import gc
 import heapq
 import logging
 import secrets
@@ -868,16 +867,16 @@ class DNSCache:
         """全量撤离+重建 — TLB 友好分配版本
 
         TLB (Thread-Local Buffer) 分配策略：
-        所有新 CacheEntry 在 GC 后的紧循环中连续分配，
+        所有新 CacheEntry 在紧循环中连续分配，
         保证它们落入同一批新 pymalloc arena，arena 利用率最大化。
 
         流程：
         1. 持有锁：收集存活条目 (key, wire_bytes, ttl, created_at)
         2. 持有锁：清空缓存 + 提升世代
-        3. 释放锁：4 轮全量 GC → 让旧 arena 变成 fully-free → munmap
+        3. 释放锁：await asyncio.sleep(0) 让出事件循环一次（不再在这里跑全代 GC）
         4. 重新持有锁：TLB 批量分配所有新 CacheEntry（无 Message 对象）
         5. 新条目标记为新世代，初始 _hit_count = 0
-           ★ 不覆盖 GC 期间其他协程写入的新数据
+           ★ 不覆盖让出期间其他协程写入的新数据
         Returns:
             幸存条目数
         """
@@ -905,11 +904,17 @@ class DNSCache:
             self._current_epoch = new_epoch
             self._epoch_stats = {new_epoch: len(items)}
 
-        # 第二阶段：释放锁后执行 4 轮全量 GC
-        # pymalloc 在 GC 时会扫描所有 arena，将完全空闲的 pool 合并后 munmap
-        # 4 轮确保所有链式引用被彻底遍历
-        for _ in range(4):
-            gc.collect(generation=2)
+        # 第二阶段：释放锁后只让出事件循环一次，不再在这里连跑全代 GC。
+        #
+        # 2026-12 实测（CPython 3.13.17，2 万条真实 DNSCache 条目）：rebuild()
+        # 在事件循环线程里跑 4 轮 gc.collect(2)，整个 rebuild 66.8ms、事件
+        # 循环心跳最大间隔 66.8ms（≈全代 GC 每次 15-20ms 的连续停顿）；
+        # 而引用计数已经在 clear() 时释放了旧条目，GC 轮次后 RSS 并没有
+        # 下降（79.9MB → 83.3MB）。GC 是 GIL 下 stop-the-world 的操作，
+        # 放在 DNS 查询的同一线程里做只会把等待中的查询一起冻住。
+        # 全代 GC 改由 optimizer._gc_loop 按内存压力/空闲情况统一触发，
+        # 这里只让出一次事件循环，让 await 缓存锁的查询先得到执行。
+        await asyncio.sleep(0)
 
         # 第三阶段：TLB 批量分配 — 重新持有锁，从 wire bytes 紧凑重建
         async with self._lock:
@@ -949,12 +954,13 @@ class DNSCache:
         return survived
 
     async def defrag(self) -> int:
-        """碎片整理：重排条目 + 全代 GC
+        """碎片整理：按 wire 大小重排条目（不再在事件循环内跑全代 GC）
 
         重排条目顺序使其在 pymalloc arena 中紧凑排列，
         self._cache.clear() 触发引用计数释放老 CacheEntry，
         其 pymalloc pool 变为 fully-free 后被 munmap。
-        然后执行 gc.collect(2) 作为安全网，确保循环引用也被清理。
+        不再在事件循环线程里执行全代 GC（全代 GC 由 optimizer 按内存压力和
+        空闲状态统一触发；实测在这里连跑 gc.collect(2) 只会增加 60ms 级停顿）。
         """
         async with self._lock:
             if not self._cache:
@@ -986,15 +992,18 @@ class DNSCache:
                     self._schedule_prefetch(key, entry)
             self._stats["size"] = len(self._cache)
 
-        # ★ P2: 锁外执行 3 轮全代 GC — 确保所有旧 arena 变为 fully-free → munmap
-        #     多轮 GC 确保所有链式引用被彻底遍历（与 rebuild() 逻辑一致）
-        for _ in range(3):
-            gc.collect(generation=2)
+        # ★ P2: 不再在锁外执行 3 轮全代 GC。
+        # 实测 2 万条缓存 defrag 时 77.6ms 的循环停顿里约 60ms 来自这 3 轮
+        # gc.collect(2)，而 defrag 前后 RSS 79.9MB → 81.9MB，没有收益。
+        # 条目对象是引用计数释放的（CacheEntry 用 __slots__，无循环引用），
+        # 全代 GC 留给 optimizer._gc_loop（内存压力或空闲时）按需执行。
+        # 这里只让出事件循环，避免 defrag 之后紧接着的查询排在同一轮回调里。
+        await asyncio.sleep(0)
 
         # ★ P2: defrag 后重置插入计数器，下次 defrag 从干净起点开始计数
         self._insert_count = 0
 
-        logger.debug("★ 缓存碎片整理完成，条目数: %d (3轮全代GC, 重置insert_count)", len(self._cache))
+        logger.debug("★ 缓存碎片整理完成，条目数: %d (重置insert_count)", len(self._cache))
         return len(self._cache)
 
     async def clear(self):

@@ -29,7 +29,8 @@ from io import BytesIO, StringIO
 from pathlib import Path
 from urllib.parse import urlparse
 
-import aiohttp
+import ipaddress
+import httpx
 import socket
 import concurrent.futures
 import gc
@@ -47,11 +48,13 @@ DEFAULT_MAX_SIZE = 50 * 1024 * 1024
 
 # 大文件规则下载超时：**不能设置 total 硬上限**。
 # 实测 tif.txt 约 35.9MB，而 cdn.jsdelivr.net 在该线路只有 ~0.07-0.46MB/s，
-# 80s total 必然在下载完成前触发 asyncio.TimeoutError（日志“加载规则超时 80s”）。
+# 80s total 必然在下载完成前触发超时（日志“加载规则超时 80s”）。
 # 这里改成“连接超时 + 读取空闲超时”：只要还在持续收数据就继续下载；
 # 真正卡住（60s 没有任何数据）才失败。大小上限仍由 DEFAULT_MAX_SIZE 控制。
-_LARGE_DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(
-    total=None, sock_connect=15, sock_read=60)
+# 1.0.4：aiohttp 已移除，改用 httpx.Timeout（connect/read/write/pool 独立设置，
+# 不设 total）。
+_LARGE_DOWNLOAD_TIMEOUT = httpx.Timeout(
+    connect=15.0, read=60.0, write=60.0, pool=15.0)
 
 
 async def _read_response_limited(resp, max_size: int = DEFAULT_MAX_SIZE):
@@ -60,9 +63,12 @@ async def _read_response_limited(resp, max_size: int = DEFAULT_MAX_SIZE):
     不能再用 `await resp.read()` 后检查大小：Content-Length 缺失（jsdelivr
     是 chunked）时，恶意/异常服务器可以无限发送，内存会先被撑爆。
     返回 bytes；超过 max_size 返回 None。
+
+    1.0.4 起 resp 是 httpx.Response（在 ``client.stream()`` 上下文中），
+    用 ``aiter_bytes()`` 逐块读取解码后的内容（httpx 自动解 gzip/deflate）。
     """
     buf = bytearray()
-    async for chunk in resp.content.iter_chunked(1024 * 1024):
+    async for chunk in resp.aiter_bytes():
         buf.extend(chunk)
         if len(buf) > max_size:
             return None
@@ -1639,8 +1645,9 @@ class DomainIndex:
 
 class _EncryptedDNSResolver:
     """
-    aiohttp 自定义 DNS 解析器 — 使用程序中的加密上游（DoH/DoT/DoQ）解析域名。
-    实现 aiohttp 的 resolver 接口，用于过滤规则下载时的安全域名解析。
+    加密 DNS 解析器 — 使用程序中的加密上游（DoH/DoT/DoQ）解析域名。
+    1.0.4 起由 ``_EncryptedDNSNetworkBackend`` 在 httpcore 建立 TCP 连接前调用，
+    用于过滤规则下载时的安全域名解析（aiohttp 已移除，不再是它的 resolver）。
 
     解析路径**跟随当前上游配置**（不额外走 bootstrap 明文）：
       * `iterative.enabled=true` 且没有加密上游（纯迭代模式，`upstream.enabled=false`）
@@ -1656,9 +1663,9 @@ class _EncryptedDNSResolver:
 
     async def resolve(self, host: str, port: int = 0, family: int = 0):
         """
-        aiohttp resolver 接口。
-        通过加密上游并行查询 A + AAAA 记录，返回 IP 列表。
-        aiohttp 自动使用原始 hostname 做 SNI 和证书验证。
+        通过加密上游并行查询 A + AAAA 记录，返回地址字典列表（host/port/
+        family/proto/flags）。TLS 的 SNI 与证书校验由 httpcore/httpx 继续
+        使用 URL 的原始主机名完成，这里只负责把域名换成可连接的 IP。
         """
         if not host or not self._resolver_manager:
             return []
@@ -1727,6 +1734,78 @@ class _EncryptedDNSResolver:
 
     async def close(self):
         pass
+
+
+class _EncryptedDNSNetworkBackend:
+    """httpcore 网络后端包装：TCP 建连前先用项目加密上游解析域名。
+
+    背景（1.0.4）：aiohttp 已从依赖中移除，规则下载改用 httpx。aiohttp 时代
+    通过 ``TCPConnector(resolver=_EncryptedDNSResolver(...))`` 注入自定义解析；
+    httpx 没有公开的 resolver 参数，但 httpcore 的连接池把建连委托给
+    ``AsyncNetworkBackend.connect_tcp()``。这里保留原后端，只把域名解析这一步
+    换成 ``_EncryptedDNSResolver``（与用户查询同一条 DoH/DoT/DoQ/迭代链路），
+    拿到 IP 后再调用原后端。TLS 的 SNI / 证书校验仍由上层按 URL 原始主机名
+    完成（connect_tcp 只返回 TCP 流，不改写 URL）。
+    """
+
+    def __init__(self, resolver, inner):
+        self._resolver = resolver
+        self._inner = inner
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None,
+                          socket_options=None):
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            # 域名：先走加密上游解析
+            records = await self._resolver.resolve(
+                host, int(port), socket.AF_UNSPEC)
+            last_exc = None
+            for rec in records:
+                ip = rec.get("host")
+                if not ip:
+                    continue
+                try:
+                    return await self._inner.connect_tcp(
+                        ip, port, timeout=timeout, local_address=local_address,
+                        socket_options=socket_options)
+                except Exception as e:  # 换下一个地址，全部失败再抛出最后一个
+                    last_exc = e
+            if last_exc is not None:
+                raise last_exc
+            raise OSError(f"加密 DNS 未解析到 {host} 的可用地址")
+        return await self._inner.connect_tcp(
+            host, port, timeout=timeout, local_address=local_address,
+            socket_options=socket_options)
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        return await self._inner.connect_unix_socket(
+            path, timeout=timeout, socket_options=socket_options)
+
+    async def sleep(self, seconds):
+        await self._inner.sleep(seconds)
+
+
+def _new_rule_download_transport(resolver_manager=None, **transport_kwargs):
+    """构建规则下载用 httpx 传输层。
+
+    给定 resolver_manager 时，域名解析改走项目加密上游（等价于原
+    aiohttp 的 TCPConnector(resolver=...)）；否则使用系统 DNS。
+    **实现依赖**：需要 httpx 底层 httpcore.AsyncConnectionPool 的
+    ``_network_backend`` 属性（httpx 0.28+/httpcore 1.x 均存在）。
+    如未来版本改名，会记录 warning 并退回系统 DNS，不影响下载功能。
+    """
+    transport = httpx.AsyncHTTPTransport(trust_env=False, **transport_kwargs)
+    if resolver_manager is not None:
+        pool = getattr(transport, "_pool", None)
+        inner = getattr(pool, "_network_backend", None)
+        if pool is None or inner is None:
+            logger.warning(
+                "httpx/httpcore 缺少 _pool._network_backend，规则下载改用系统 DNS")
+        else:
+            pool._network_backend = _EncryptedDNSNetworkBackend(
+                _EncryptedDNSResolver(resolver_manager), inner)
+    return transport
 
 
 class FilterEngine:
@@ -2234,30 +2313,33 @@ class FilterEngine:
 
     async def _fetch_url_async(self, url: str, max_size: int = DEFAULT_MAX_SIZE,
                                timeout: int = 30) -> Optional[str]:
-        """获取远程 URL 内容（全量模式，向下兼容）"""
+        """获取远程 URL 内容（全量模式，向下兼容；1.0.4 起使用 httpx）"""
+        headers = {"User-Agent": "ECHGUARD/1.0",
+                   "Accept-Encoding": "gzip, deflate"}
         try:
-            headers = {"User-Agent": "ECHGUARD/1.0",
-                       "Accept-Encoding": "gzip, deflate"}
-            async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=timeout),
+            timeout_obj = httpx.Timeout(timeout)
+            async with httpx.AsyncClient(
+                timeout=timeout_obj,
                 headers=headers,
-            ) as session:
-                async with session.get(url, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
-                    if resp.status != 200:
-                        logger.error("获取 URL %s 失败: HTTP %d", url, resp.status)
+                trust_env=False,
+                follow_redirects=False,
+            ) as client:
+                async with client.stream("GET", url, timeout=timeout_obj) as resp:
+                    if resp.status_code != 200:
+                        logger.error("获取 URL %s 失败: HTTP %d", url, resp.status_code)
                         return None
                     content_length = resp.headers.get("Content-Length")
                     if content_length and int(content_length) > max_size:
                         logger.error("URL %s 文件过大: %s bytes (限制 %d)",
                                      url, content_length, max_size)
                         return None
-                    raw = await resp.read()
-                    if len(raw) > max_size:
-                        logger.error("URL %s 实际大小 %d 超过限制 %d",
-                                     url, len(raw), max_size)
+                    raw = await _read_response_limited(resp, max_size)
+                    if raw is None:
+                        logger.error("URL %s 实际大小超过限制 %d",
+                                     url, max_size)
                         return None
             return raw.decode("utf-8", errors="replace")
-        except asyncio.TimeoutError:
+        except (httpx.TimeoutException, asyncio.TimeoutError):
             logger.error("获取 URL %s 超时 (%ds)", url, timeout)
             return None
         except Exception as e:
@@ -2564,24 +2646,20 @@ class FilterEngine:
         """
         try:
             # Range 分片必须拿到未压缩的原始字节，否则分片边界无意义
-            # （aiohttp 默认会带 Accept-Encoding，CDN 可能回 br/gzip 导致
-            #   "Can not decode content-encoding" 而整体失败）
+            # （客户端会带 Accept-Encoding，CDN 可能回 br/gzip 导致分片
+            #   边界与解码字节不对应，所以这里显式要 identity）
             headers = {"User-Agent": "ECHGUARD/1.0",
                        "Accept-Encoding": "identity"}
-            connector = None
-            if self._resolver_manager is not None:
-                resolver = _EncryptedDNSResolver(self._resolver_manager)
-                connector = aiohttp.TCPConnector(resolver=resolver)
+            transport = _new_rule_download_transport(self._resolver_manager)
 
-            # 修复：HEAD 探测与分片下载必须共用同一个 session/connector。
-            # 原实现在 HEAD 的 `async with ClientSession(connector=...)` 退出时连带
-            # 关闭了 connector（session 默认拥有传入的 connector），随后分片复用
-            # 这个已关闭的 connector → "Session is closed"，分片下载整体失败。
-            async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=timeout),
+            # 探测与分片下载共用同一个 httpx.AsyncClient（同一个传输层/连接池）。
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(timeout),
                 headers=headers,
-                connector=connector,
-            ) as session:
+                transport=transport,
+                trust_env=False,
+                follow_redirects=False,
+            ) as client:
                 # 1. 只用 GET Range: 0-0 探测。
                 #    不能信 HEAD 的 Content-Length：jsdelivr 的 HEAD 返回的是
                 #    **压缩表示**的长度（实测 tif.txt HEAD=8,960,183，而
@@ -2595,11 +2673,11 @@ class FilterEngine:
                     "Range": "bytes=0-0",
                     "Accept-Encoding": "identity",
                 }
-                async with session.get(
-                    url, headers=probe_headers,
-                    timeout=aiohttp.ClientTimeout(total=20),
+                async with client.stream(
+                    "GET", url, headers=probe_headers,
+                    timeout=httpx.Timeout(20),
                 ) as probe:
-                    if probe.status != 206:
+                    if probe.status_code != 206:
                         return None
                     enc = (probe.headers.get("Content-Encoding", "")
                            or "").lower().strip()
@@ -2634,15 +2712,15 @@ class FilterEngine:
                         "Range": range_hdr,
                         "Accept-Encoding": "identity",
                     }
-                    async with session.get(
-                        url, headers=chunk_headers,
+                    async with client.stream(
+                        "GET", url, headers=chunk_headers,
                         timeout=_LARGE_DOWNLOAD_TIMEOUT,
                     ) as resp:
                         # 必须是 206。200 表示服务器忽略了 Range 返回整份文件，
                         # 按分片长度校验会得到“最后一片任意长度都接受”的错误。
-                        if resp.status != 206:
+                        if resp.status_code != 206:
                             raise IOError(
-                                f"分片 {idx} HTTP {resp.status}: {range_hdr}"
+                                f"分片 {idx} HTTP {resp.status_code}: {range_hdr}"
                             )
                         enc = (resp.headers.get("Content-Encoding", "")
                                or "").lower().strip()
@@ -2664,7 +2742,7 @@ class FilterEngine:
                                 f"分片 {idx} Content-Range 不匹配: "
                                 f"{content_range!r}，期望 bytes {start}-{end}/{file_size}"
                             )
-                        data = await resp.read()
+                        data = await resp.aread()
                         expected = end - start + 1
                         # 所有分片（包括最后一片）都必须精确匹配；旧实现
                         # 对最后一片放行任意长度，可能拼出尾部缺字节/多字节
@@ -2719,7 +2797,7 @@ class FilterEngine:
                     return None
                 return result
 
-        except asyncio.TimeoutError:
+        except (httpx.TimeoutException, asyncio.TimeoutError):
             return None
         except Exception as e:
             logger.debug("URL %s 并行下载不可用: %s，回退到流式下载", url, e)
@@ -2742,22 +2820,21 @@ class FilterEngine:
             # 并行下载不可用 → 全文 gzip 下载（字节直通解析）
             headers = {"User-Agent": "ECHGUARD/1.0",
                        "Accept-Encoding": "gzip, deflate"}
-            # 当加密上游就绪时，使用自定义 DNS 解析器（走 DoH/DoT/DoQ）
-            connector = None
-            if self._resolver_manager is not None:
-                resolver = _EncryptedDNSResolver(self._resolver_manager)
-                connector = aiohttp.TCPConnector(resolver=resolver)
+            # 当加密上游就绪时，传输层用 _EncryptedDNSNetworkBackend 走 DoH/DoT/DoQ
+            transport = _new_rule_download_transport(self._resolver_manager)
 
-            async with aiohttp.ClientSession(
+            async with httpx.AsyncClient(
                 timeout=_LARGE_DOWNLOAD_TIMEOUT,
                 headers=headers,
-                connector=connector,
-            ) as session:
-                async with session.get(
-                    url, timeout=_LARGE_DOWNLOAD_TIMEOUT
+                transport=transport,
+                trust_env=False,
+                follow_redirects=False,
+            ) as client:
+                async with client.stream(
+                    "GET", url, timeout=_LARGE_DOWNLOAD_TIMEOUT
                 ) as resp:
-                    if resp.status != 200:
-                        logger.error("获取 URL %s 失败: HTTP %d", url, resp.status)
+                    if resp.status_code != 200:
+                        logger.error("获取 URL %s 失败: HTTP %d", url, resp.status_code)
                         return False
 
                     content_length = resp.headers.get("Content-Length")
@@ -2779,7 +2856,7 @@ class FilterEngine:
                     finally:
                         del raw
 
-        except asyncio.TimeoutError:
+        except (httpx.TimeoutException, asyncio.TimeoutError):
             logger.error(
                 "从 URL %s 加载规则超时（连接 15s / 读取空闲 60s；"
                 "大文件不再受 80s 总时长限制）", url)
@@ -2804,15 +2881,17 @@ class FilterEngine:
         headers = {"User-Agent": "ECHGUARD/1.0",
                    "Accept-Encoding": "gzip, deflate"}
         try:
-            async with aiohttp.ClientSession(
+            async with httpx.AsyncClient(
                 timeout=_LARGE_DOWNLOAD_TIMEOUT,
                 headers=headers,
-            ) as session:
-                async with session.get(
-                    url, timeout=_LARGE_DOWNLOAD_TIMEOUT
+                trust_env=False,
+                follow_redirects=False,
+            ) as client:
+                async with client.stream(
+                    "GET", url, timeout=_LARGE_DOWNLOAD_TIMEOUT
                 ) as resp:
-                    if resp.status != 200:
-                        logger.error("获取 URL %s 失败: HTTP %d", url, resp.status)
+                    if resp.status_code != 200:
+                        logger.error("获取 URL %s 失败: HTTP %d", url, resp.status_code)
                         return False
                     raw = await _read_response_limited(resp)
                     if raw is None:

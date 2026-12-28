@@ -514,19 +514,26 @@ class PlainDNSServer:
         self._running = False
         self._concurrency_semaphore = asyncio.Semaphore(config.max_concurrent)
 
-        # ---------- UDP 有界 worker 池 ----------
-        # 原实现每个 UDP 请求 `asyncio.ensure_future` 建一个 task，高并发下
-        # task 创建/销毁 + 调度 + GC 开销叠加，表现为 p99 长尾（实测 30 并发
-        # p50 19.9ms 但 p99 1142ms；同负载 TCP 因「每连接一个常驻协程循环」
-        # 只有 25.5ms）。这里改为 N 个常驻 worker 消费有界队列。
-        # 数量与队列上限都做范围钳制（与 doh_max_connections 同一风格）。
+        # ---------- UDP 有界「投递 worker + 查询任务」两层结构 ----------
+        # 历史实现让 worker 直接 await 完整查询：一个查询在等上游的几十毫秒
+        # 里一直占着 worker，实际并发被钉死在 worker 数（实测 workers=2、
+        # 64 并发、每次慢 50ms 时 peak=2、p99=1915ms；workers=8 时 peak=8、
+        # p99=485ms，而且 8 个慢查询会把后面所有缓存命中一起堵住）。
+        # 现在 worker 只负责「从有界队列取出一条 → 创建查询任务 → 立刻回到
+        # 队列」，真正的并发由 _concurrency_semaphore 控制（max_concurrent）。
+        # 待处理总量仍被 _udp_queue_max 封顶：队列长度 + 在飞任务数 >= 上限
+        # 就丢弃（UDP 语义允许丢包），不会因为洪峰无限创建任务。
+        # 数量与上限都做范围钳制（与 doh_max_connections 同一风格）。
         self._udp_workers = max(1, int(config.plain_dns_udp_workers))
-        # 队列上限必须与 worker 数**解耦**：一开始用 workers*4，worker 少时
-        # （如 cpu_core_limit=2 → 2 个 worker，上限只有 8）30 并发瞬间灌满，
-        # 大量查询被丢弃 → 客户端全部超时。这里给一个与并发规模匹配的下限。
-        self._udp_queue_max = max(1024, self._udp_workers * 32)
+        # 待处理总量上限必须与 worker 数**解耦**：worker 少时不能因此缩小
+        # 可排队规模。至少覆盖 max_concurrent 个在飞查询，再留 1024 余量。
+        self._udp_queue_max = max(
+            1024, self._udp_workers * 32, int(config.max_concurrent) + 1024,
+        )
         self._udp_queue: Optional[asyncio.Queue] = None
         self._udp_worker_tasks: List[asyncio.Task] = []
+        # 在飞查询任务（待取信号量 + 正在解析）；同时用它的长度做准入计数。
+        self._udp_tasks: set = set()
         self._udp_dropped = 0
         self._tcp_backlog = config.connection_pool_size  # 从 connection_pool_size 取值（默认 100）
 
@@ -609,6 +616,16 @@ class PlainDNSServer:
         q = self._udp_queue
         if q is None:
             return
+        # 准入：队列里等待的 + 已投递在飞的 >= 上限就丢弃。必须在这里算总量，
+        # 因为 worker 会把队列迅速抽干转成任务，只看 q.qsize() 会失去上限。
+        if q.qsize() + len(self._udp_tasks) >= self._udp_queue_max:
+            self._udp_dropped += 1
+            if self._udp_dropped % 1000 == 1:
+                logger.warning(
+                    "普通 DNS [UDP] 待处理查询已达上限（%d），累计丢弃 %d 个查询；"
+                    "在途查询被上游拖慢，请检查上游健康或调大 performance.max_concurrent",
+                    self._udp_queue_max, self._udp_dropped)
+            return
         try:
             q.put_nowait((data, addr, transport))
         except asyncio.QueueFull:
@@ -617,25 +634,49 @@ class PlainDNSServer:
             if self._udp_dropped % 1000 == 1:
                 logger.warning(
                     "普通 DNS [UDP] 队列已满（上限 %d），累计丢弃 %d 个查询；"
-                    "可调大 server.plain_dns.udp_workers 缓解",
+                    "在途查询被上游拖慢，请检查上游健康或调大 performance.max_concurrent",
                     self._udp_queue_max, self._udp_dropped)
 
     async def _udp_worker_loop(self):
-        """常驻 UDP worker：从队列取查询并处理，异常不退出循环"""
+        """常驻 UDP 投递 worker：只负责取队列入队查询任务，不等待查询完成。
+
+        查询在独立任务里执行（受 _concurrency_semaphore 全局限流），因此
+        慢上游不会占住 worker，也不会阻塞后续缓存命中查询的投递。
+        """
         q = self._udp_queue
         while self._running:
             try:
                 data, addr, transport = await q.get()
             except asyncio.CancelledError:
                 raise
+            if not self._running:
+                q.task_done()
+                break
             try:
-                await self._process_query(data, addr, transport)
-            except asyncio.CancelledError:
-                raise
+                task = asyncio.create_task(
+                    self._process_query(data, addr, transport),
+                    name="plain-dns-udp-query",
+                )
+                self._udp_tasks.add(task)
+                task.add_done_callback(self._udp_task_done)
             except Exception as e:
-                logger.debug("普通 DNS [UDP] worker 处理异常: %s", e)
+                # 事件循环正在关闭 / create_task 失败：只记一条，不让 worker 退出
+                logger.debug("普通 DNS [UDP] 投递查询任务失败: %s", e)
+                self._udp_dropped += 1
             finally:
                 q.task_done()
+
+    def _udp_task_done(self, task: asyncio.Task):
+        """查询任务完成回调：回收引用并取走异常，避免 'never retrieved' 告警"""
+        self._udp_tasks.discard(task)
+        if task.cancelled():
+            return
+        try:
+            exc = task.exception()
+        except Exception:
+            return
+        if exc is not None:
+            logger.debug("普通 DNS [UDP] 查询任务异常: %s", exc)
 
     async def _process_query(self, data: bytes, addr: tuple,
                               transport: Optional[asyncio.DatagramTransport] = None):
@@ -1254,7 +1295,7 @@ class PlainDNSServer:
         # 立刻置位：下面 create_datagram_endpoint / start_server 都是 await 点，
         # 期间若有第二次 start() 进来，幂等检查能挡住（否则两组 worker 都会起来）。
         self._running = True
-        logger.info("普通 DNS [UDP] 有界 worker 池: %d 个 worker，队列上限 %d",
+        logger.info("普通 DNS [UDP] 有界投递 worker 池: %d 个 worker，待处理上限 %d",
                     self._udp_workers, self._udp_queue_max)
 
         # ---------- UDP ----------
@@ -1326,6 +1367,12 @@ class PlainDNSServer:
                                      return_exceptions=True)
             self._udp_worker_tasks = []
             self._udp_queue = None
+            for task in list(self._udp_tasks):
+                task.cancel()
+            if self._udp_tasks:
+                await asyncio.gather(*list(self._udp_tasks),
+                                     return_exceptions=True)
+            self._udp_tasks.clear()
         self._running = started
 
         # 后台预热根区 DNSKEY：不阻塞监听启动，只在该进程启用迭代解析时做。
@@ -1366,6 +1413,14 @@ class PlainDNSServer:
             await asyncio.gather(*self._udp_worker_tasks, return_exceptions=True)
         self._udp_worker_tasks = []
         self._udp_queue = None
+
+        # 取消还在途的查询任务（worker 已全部退出，不会再有新任务加入）
+        inflight = list(self._udp_tasks)
+        for task in inflight:
+            task.cancel()
+        if inflight:
+            await asyncio.gather(*inflight, return_exceptions=True)
+        self._udp_tasks.clear()
 
         # 关闭 TCP server
         for tcp_server in [self._tcp_server_v4, self._tcp_server_v6]:

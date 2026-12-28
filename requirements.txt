@@ -11,8 +11,8 @@ pyOpenSSL>=24.0.0
 # 上游 DoH（HTTP/2，ALPN=h2；sni_hostname 直连 IP 需要较新的 httpcore）
 httpx>=0.28.0
 httpx[http2]
-# 本地 DoH 前端（aiohttp 站点）
-aiohttp>=3.9.0
+# 1.0.4：本地 DoH 前端为自研协议层（h11 / h2 / aioquic），规则下载与上游
+# DoH 使用 httpx；不再依赖 aiohttp。
 # ECH DoH 的 HTTP/2 帧：crypto/resolvers/ech_doh.py 直接使用 h2 库驱动帧，
 # 不再手写 HTTP/1.1 请求（项目策略禁用 HTTP/1.1）
 h2>=4.1.0

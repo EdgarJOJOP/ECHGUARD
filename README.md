@@ -208,8 +208,8 @@ set "NUITKA_CACHE_DIR=%CD%\.nuitka-cache"
     --windows-console-mode=force ^
     --windows-icon-from-ico=assets/ECHGUARD.ico ^
     --product-name=ECHGUARD ^
-    --product-version=1.0.3 ^
-    --file-version=1.0.3 ^
+    --product-version=1.0.4 ^
+    --file-version=1.0.4 ^
     --output-dir=dist ^
     --output-filename=ECHGUARD.exe ^
     main.py

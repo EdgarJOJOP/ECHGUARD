@@ -22,15 +22,13 @@ import dns.rdatatype
 import dns.asyncquery
 import dns.flags
 
-import aiohttp
-
 from config import Config
 from consistency_verifier import ResponseConsistencyVerifier, ResponseRecord, ConsistencyVerdict
 from anomaly_detector import AnomalyDetector
 from crypto.ech_fetcher import ECHConfigFetcher
 from dnssec import DNSSECQueryWrapper, DNSSECValidator
 from resolvers.base import BaseResolver
-from resolvers.doh import DoHResolver, _MultiHostResolver
+from resolvers.doh import DoHResolver
 from resolvers.dot import DoTResolver
 from cache import get_query_wire, clear_query_cache
 from resolvers.doq import DoQResolver
@@ -206,9 +204,6 @@ class ResolverManager:
         self._ech_fetchers: Dict[str, ECHConfigFetcher] = {}  # hostname -> ECHConfigFetcher
         self._ech_warmup_failed: set = set()  # hostnames whose ECH warmup all failed
         self._openssl4_wrapper = None  # OpenSSL 4.0 wrapper（ECH；如不可用则为 None）
-        # 全局共享的 aiohttp.ClientSession（所有 DoH 上游共用，消除多个连接池）
-        self._shared_doh_session: Optional[aiohttp.ClientSession] = None
-        self._shared_doh_resolver: Optional[_MultiHostResolver] = None
         # DNS 响应一致性验证器（多上游交叉验证，可选）
         self._consistency_verifier = consistency_verifier
         # DNS 响应异常检测器（RTT/大小/TTL 基线，可选）
@@ -329,11 +324,10 @@ class ResolverManager:
             else:
                 logger.info("无 ECH 配置或 OpenSSL 4.0 不可用，跳过")
 
-        # 3b. 创建全局共享的 aiohttp.ClientSession（所有 DoH 上游共用）
-        #     显著减少独立连接池的内存开销
-        await self._init_shared_doh_session()
-
         # 4. 创建加密上游解析器
+        #    （DoH 上游各自持有 httpx.AsyncClient，HTTP/2 多路复用同一连接；
+        #      早期「全局共享 HTTP session」的 HTTP/1.1 死路径已删除；
+        #      1.0.4 起 aiohttp 依赖已整体移除，见 resolvers/doh.py 模块 docstring）
         await self._create_upstream_resolvers()
 
         # 5. 将 connection_pool_size 注入 DoQ 全局并发限制
@@ -583,41 +577,6 @@ class ResolverManager:
         logger.info("ECH 获取器初始化完成: %d/%d 个上游启用, %d 有效, %d 预热失败",
                      enabled_count, len(self._ech_fetchers), valid_count, failed_count)
 
-    async def _init_shared_doh_session(self):
-        """
-        创建全局共享的 aiohttp.ClientSession + _MultiHostResolver。
-        所有 DoH 上游共用一个连接池，显著减少内存占用。
-        """
-        if not self.config.doh_servers:
-            return
-
-        # 收集所有 DoH 主机名 → bootstrap IP 映射
-        self._shared_doh_resolver = _MultiHostResolver()
-        for url in self.config.doh_servers:
-            hostname = url.replace("https://", "").split("/")[0].split(":")[0]
-            cached_ips = self._bootstrap_cache.get(hostname, [])
-            if cached_ips:
-                self._shared_doh_resolver.add_host(hostname, cached_ips)
-
-        pool_size = max(1, self.config.connection_pool_size)
-        n_doh = max(1, len(self.config.doh_servers))
-        connector = aiohttp.TCPConnector(
-            limit=pool_size,
-            limit_per_host=max(1, pool_size // n_doh),
-            ttl_dns_cache=300,
-            force_close=False,
-            resolver=self._shared_doh_resolver if any(self._bootstrap_cache.values()) else None,
-            # 不在这里设 ssl，由 doh.py 的 resolve() 在每个请求中传入 ssl=self._ssl_context
-        )
-        self._shared_doh_session = aiohttp.ClientSession(
-            connector=connector,
-            timeout=aiohttp.ClientTimeout(total=self.config.parallel_timeout),
-        )
-        logger.info(
-            "全局共享 DoH session 已创建 (pool_size=%d, upstreams=%d)",
-            pool_size, n_doh,
-        )
-
     async def _create_upstream_resolvers(self):
         """创建加密上游解析器"""
         timeout = self.config.parallel_timeout
@@ -687,8 +646,6 @@ class ResolverManager:
                                            connect_ips=cached_ips,
                                            concurrency=self.config.connection_pool_size,
                                            ca_path=ca_path or "",
-                                           shared_session=self._shared_doh_session,
-                                           shared_resolver=self._shared_doh_resolver,
                                            protocols=doh_protocols,
                                            ciphers=self.config.tls_ciphers)
                 else:
@@ -699,8 +656,6 @@ class ResolverManager:
                                        connect_ips=cached_ips,
                                        concurrency=self.config.connection_pool_size,
                                        ca_path=ca_path or "",
-                                       shared_session=self._shared_doh_session,
-                                       shared_resolver=self._shared_doh_resolver,
                                        protocols=doh_protocols,
                                        ciphers=self.config.tls_ciphers)
             self._upstream_servers.append(UpstreamServer(resolver, "doh"))
@@ -1112,7 +1067,7 @@ class ResolverManager:
     async def _auto_recover(self):
         """
         自动恢复：当检测到无可用上游服务器时调用。
-        1. 重置所有持久连接（关闭失效的 aiohttp 会话等）
+        1. 重置所有持久连接（httpx h2 / aioquic h3 / TLS 连接池）
         2. 重新启用所有上游服务器
         3. 进入恢复模式（首次失败不计入连续失败）
         4. 异步刷新 bootstrap IP 缓存（失败不影响恢复）
@@ -1948,14 +1903,6 @@ class ResolverManager:
                 fetcher.close()
             except Exception as e:
                 logger.debug("解析管理器关闭 ECH fetcher 异常: %s", e)
-
-        # 关闭全局共享 DoH session
-        if self._shared_doh_session and not self._shared_doh_session.closed:
-            try:
-                await self._shared_doh_session.close()
-            except Exception as e:
-                logger.debug("解析管理器关闭共享 DoH session 异常: %s", e)
-            self._shared_doh_session = None
 
     async def resolve_dnskey(self, query_bytes: bytes) -> Optional[bytes]:
         """

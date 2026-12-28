@@ -8,13 +8,12 @@
 """
 
 import os
-import hmac
-import secrets
 import ssl
 import base64
 import asyncio
 import logging
 import time
+import json
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlsplit
 
@@ -54,10 +53,7 @@ except ImportError:  # pragma: no cover
     _sys.modules.setdefault("sniffio", _sniffio_stub)
 # ---------------------------------------------------------------------------
 
-from aiohttp import web
-
 import h11
-import httpx
 from h2.config import H2Configuration
 from h2.connection import H2Connection
 from h2.events import (
@@ -108,18 +104,16 @@ logger = logging.getLogger("echguard.doh-server")
 # 为什么需要它：
 #   Windows 11 的原生 DoH 客户端（Dnscache 服务）只实现 HTTP/2 over TLS
 #   （ALPN = "h2"）这一种 DoH 传输；HTTP/1.1-only 的端点会被直接判为不可用
-#   （设置页仍可能显示"已加密"，但应用解析全部失败）。而 aiohttp 只提供
-#   HTTP/1.1，且不协商 ALPN（实测 ssl_object.selected_alpn_protocol() 返回
-#   None），所以纯 aiohttp 的本地 DoH 永远无法被 Win11 原生客户端采纳。
+#   （设置页仍可能显示"已加密"，但应用解析全部失败）。aiohttp 只提供
+#   HTTP/1.1，且不协商 ALPN，所以旧版纯 aiohttp 的本地 DoH 无法被 Win11
+#   原生客户端采纳。
 #
-# 架构：
-#   客户端 ──TLS/TCP──> [ALPN 分流: h2 | http/1.1] ─┐
-#                                                   ├─ HTTP/1.1 明文 ─> aiohttp
-#   客户端 ──QUIC/UDP─> [HTTP/3] ──────────────────┘   （现有查询/缓存/过滤/DNSSEC 逻辑）
-#
-#   - 内部 aiohttp 站点只监听 127.0.0.1 的随机端口，不对外暴露；
-#   - 三种入口都用 httpx 把请求转发给内部站点（带 X-Forwarded-For，
-#     使单 IP 限速与查询日志仍能取到真实客户端地址）；
+# 架构（1.0.4 起不再使用 aiohttp，也不再启动内部明文 HTTP 站点）：
+#   客户端 ──TLS/TCP──> [自研 ALPN 分流: h2 | http/1.1] ─┐
+#                                                        ├─ 进程内直接调用
+#   客户端 ──QUIC/UDP─> [自研 HTTP/3 解析层] ─────────────┘   DoHServer 处理函数
+#   - 三种入口的结果都收敛为状态码 + 响应头 + bytes 响应体（DoHResponse），
+#     由各自协议层写回客户端；没有回环 HTTP 转发，也就没有内部站点端口。
 #   - 可用协议集合由 server.doh.protocols 决定，降级链 h3 → h2 → h1.1
 #     （三者全关时回落 HTTP/1.1）。
 # ============================================================
@@ -142,26 +136,17 @@ except ImportError:
 # 单次读缓冲（DNS 报文很小，64 KiB 足够；过大会增加并发连接内存占用）
 FRONTEND_READ_CHUNK = 65536
 
-# 单个 HTTP 请求体的硬上限（DNS 报文最大 64 KiB，与内部 aiohttp 的
-# client_max_size 一致）。前端是自研解析层，必须自己封顶：aiohttp 的
-# client_max_size 只保护内部站点，管不到前端的读循环。
+# 单个 HTTP 请求体的硬上限（DNS 报文最大 64 KiB）。前端是自研解析层，
+# 必须在自己的读循环里封顶（历史上这里依靠内部 aiohttp 的 client_max_size）。
 FRONTEND_MAX_BODY = 65536
-
-# 内部站点鉴权头：启动时随机生成、前端固定注入、handler 常量时间校验。
-# 否则本机任意进程都能直连「仅 127.0.0.1 的明文内部端口」并伪造
-# X-Forwarded-For，从而绕过单 IP 限速、污染查询日志。
-INTERNAL_TOKEN_HEADER = "x-internal-token"
 
 # HTTP/3 错误码（RFC 9114 §8.1）：请求体超限时用于重置流。
 # aioquic 的 H3Connection 没有 send_reset_stream，需要走底层 QuicConnection。
 H3_EXCESSIVE_LOAD = 0x0107
 
-# 透传给内部站点的请求头白名单（其余 hop-by-hop 头一律丢弃）
-FORWARD_REQUEST_HEADERS = ("accept", "content-type", "user-agent", "cache-control")
-
 # 回传给客户端的响应头白名单。
 # content-length 由前端按实际 body 长度重算，content-encoding 不透传
-# （内部站点返回的是已解码内容，透传压缩头会导致长度/编码不一致）。
+# （处理函数返回的是未压缩内容，透传压缩头会导致长度/编码不一致）。
 FORWARD_RESPONSE_HEADERS = ("content-type", "cache-control")
 
 
@@ -213,7 +198,7 @@ class DoHProtocols:
 
 
 class DoHFrontend:
-    """DoH 协议前端：对外提供 TLS(ALPN) 与 QUIC，对内转发给本地明文 aiohttp"""
+    """DoH 协议前端：对外提供 TLS(ALPN) 与 QUIC，进程内直接调用 DoHServer 处理"""
 
     def __init__(
         self,
@@ -226,10 +211,7 @@ class DoHFrontend:
         cert_path: str,
         key_path: str,
         doh_path: str,
-        internal_host: str,
-        internal_port: int,
         protocols: DoHProtocols,
-        internal_token: str = "",
         forward_timeout: float = 30.0,
         max_connections: int = 200,
         handler=None,
@@ -242,15 +224,10 @@ class DoHFrontend:
         self.cert_path = cert_path
         self.key_path = key_path
         self.doh_path = doh_path
-        # handler 是 DoHRequestHandler：前端直接把请求交给它处理，
-        # 不再经 httpx 转发到内部明文站点（省掉一次完整 HTTP 往返）。
+        # handler 是 DoHServer：前端直接把请求交给它处理，不再经任何
+        # 内部 HTTP 站点 / 连接池转发（省掉一次完整 HTTP 往返）。
         self._handler = handler
-        self.internal_host = internal_host
-        self.internal_port = internal_port
         self.protocols = protocols
-        # 内部站点鉴权令牌（由 DoHServer 生成），随每个转发请求注入，
-        # 使内部明文端口只接受来自本前端、而不是任意本机进程的请求。
-        self.internal_token = internal_token
         self.forward_timeout = forward_timeout
         # 连接上限以配置为准（performance.doh_max_connections），
         # 仅在配置非法（<=0）时才回退默认值，不擅自抬高下限
@@ -263,7 +240,6 @@ class DoHFrontend:
 
         self._servers: List[asyncio.AbstractServer] = []
         self._quic_servers: List[object] = []
-        self._client: Optional[httpx.AsyncClient] = None
         # 已成功监听的 HTTP/3 端口，按地址族区分（"IPv4"/"IPv6"）。
         # 只有对应地址族的 QUIC 监听真的起来，才在 TCP 响应里发 Alt-Svc；
         # 否则浏览器会去连一个不存在的 UDP 端口，白白多一次失败。
@@ -273,34 +249,15 @@ class DoHFrontend:
 
     # ==================== 生命周期 ====================
 
-    def _internal_base_url(self) -> str:
-        """内部站点 base_url
-
-        IPv6 字面量必须加方括号（``http://[::1]:1234``），否则 httpx/URL 解析
-        会把端口误当成地址的一部分。internal_host 现在可由配置指定为 ::1。
-        """
-        host = self.internal_host
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
-        return f"http://{host}:{self.internal_port}"
-
     async def start(self):
         """启动 TLS 前端（IPv4 必需，IPv6 可选）与 HTTP/3（可选）"""
         # 幂等：网络恢复回调（start_local_servers）每次成功都会调用 start()。
-        # 重复执行会重建 httpx.AsyncClient（旧连接池泄漏）并重复 bind。
-        if self._servers or self._client is not None:
+        # 重复执行会重复 bind（旧实现还会重建内部转发连接池）。
+        if self._servers:
             logger.debug("DoH 前端已在运行，忽略重复 start()")
             return
 
         ssl_context = self._make_ssl_context()
-        self._client = httpx.AsyncClient(
-            base_url=self._internal_base_url(),
-            timeout=httpx.Timeout(self.forward_timeout, connect=5.0),
-            limits=httpx.Limits(max_connections=256, max_keepalive_connections=64),
-            # 不读系统代理：内部转发必须直连回环
-            trust_env=False,
-            follow_redirects=False,
-        )
 
         # 按地址族显式解析 host：域名同时解析到 A/AAAA 时，IPv4 与 IPv6
         # 各绑一次、去重，避免旧实现“域名已占用 ::1 → 独立 IPv6 监听
@@ -381,13 +338,6 @@ class DoHFrontend:
             except Exception:
                 pass
         self._quic_servers.clear()
-
-        if self._client is not None:
-            try:
-                await self._client.aclose()
-            except Exception:
-                pass
-            self._client = None
 
     # ==================== TLS / QUIC 配置 ====================
 
@@ -950,11 +900,12 @@ class DoHFrontend:
         请求/响应往返。cProfile 显示它占 DoH 请求总耗时约 74%（`forward` 的
         cumtime 3.85s / 总 5.22s），是 DoH 并发吞吐的主要瓶颈。
 
-        现在直接调用 `DoHRequestHandler.process_http_request()`：跳过进程内的
+        现在直接调用 `DoHServer.process_http_request()`：跳过进程内的
         HTTP 解析与连接池，返回值仍是 (status, headers, body)，
         因此 `_serve_h11` / `_serve_h2` 的调用方**无需任何改动**。
 
-        handler 为空时回退到原 httpx 路径（用于内部站点自检/调试）。
+        1.0.4 起不再有「内部明文 aiohttp 站点」这条回退路径：handler 必须由
+        DoHServer.start() 注入，否则返回 500（正常启动不会出现）。
         """
         split = urlsplit(path or self.doh_path)
         normalized_path = split.path or self.doh_path
@@ -965,71 +916,38 @@ class DoHFrontend:
         ):
             return 400, [("content-type", "text/plain; charset=utf-8")], b"invalid request target"
 
-        # 前端自研解析层必须自己封顶（aiohttp 的 client_max_size 只保护内部站点）
+        # 前端自研解析层必须自己封顶（不依赖任何内部 HTTP 站点的 body 限制）
         if len(body) > FRONTEND_MAX_BODY:
             return 413, [("content-type", "text/plain; charset=utf-8")], b"request body too large"
 
         handler = self._handler
-        if handler is not None:
-            query: Dict[str, str] = {}
-            for k, v in parse_qsl(split.query, keep_blank_values=True):
-                query.setdefault(k, v)
-            hdrs: Dict[str, str] = {}
-            for key, value in headers:
-                hdrs.setdefault(key.lower(), value)
-            try:
-                resp = await handler.process_http_request(
-                    (method or "POST").upper(), normalized_path, query, hdrs,
-                    body, peer_ip)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.debug("DoH 前端处理异常（%s）: %s", peer_ip, e)
-                return 500, [("content-type", "text/plain; charset=utf-8")], b"internal error"
-            resp_headers = [
-                (k.lower(), v) for k, v in resp.headers.items()
-                if k.lower() in FORWARD_RESPONSE_HEADERS
-            ]
-            return resp.status, resp_headers, (resp.body or b"")
-
-        # ---- 回退：原有 httpx 转发（handler 未注入时） ----
-        forward_headers: Dict[str, str] = {}
+        if handler is None:
+            logger.error("DoH 前端未注入 handler，拒绝请求（%s %s）", method, normalized_path)
+            return 500, [("content-type", "text/plain; charset=utf-8")], b"handler not configured"
+        query: Dict[str, str] = {}
+        for k, v in parse_qsl(split.query, keep_blank_values=True):
+            query.setdefault(k, v)
+        hdrs: Dict[str, str] = {}
         for key, value in headers:
-            lowered = key.lower()
-            if lowered in FORWARD_REQUEST_HEADERS:
-                forward_headers[lowered] = value
-        # 内部站点看到的是 127.0.0.1，用 XFF 还原真实来源（限速/日志依赖它）
-        forward_headers["x-forwarded-for"] = peer_ip
-        if self.internal_token:
-            forward_headers[INTERNAL_TOKEN_HEADER] = self.internal_token
-
-        if self._client is None:
-            return 503, [("content-type", "text/plain; charset=utf-8")], b"frontend not started"
-
+            hdrs.setdefault(key.lower(), value)
         try:
-            response = await self._client.request(
-                method or "POST",
-                normalized_path,
-                headers=forward_headers,
-                content=body,
-            )
-        except httpx.TimeoutException:
-            logger.debug("内部 DoH 转发超时（%s）", peer_ip)
-            return 504, [("content-type", "text/plain; charset=utf-8")], b"gateway timeout"
-        except httpx.HTTPError as e:
-            logger.debug("内部 DoH 转发失败（%s）: %s", peer_ip, e)
-            return 502, [("content-type", "text/plain; charset=utf-8")], b"bad gateway"
-
-        response_headers = [
-            (key.lower(), value)
-            for key, value in response.headers.items()
-            if key.lower() in FORWARD_RESPONSE_HEADERS
+            resp = await handler.process_http_request(
+                (method or "POST").upper(), normalized_path, query, hdrs,
+                body, peer_ip)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug("DoH 前端处理异常（%s）: %s", peer_ip, e)
+            return 500, [("content-type", "text/plain; charset=utf-8")], b"internal error"
+        resp_headers = [
+            (k.lower(), v) for k, v in resp.headers.items()
+            if k.lower() in FORWARD_RESPONSE_HEADERS
         ]
-        return response.status_code, response_headers, response.content
+        return resp.status, resp_headers, (resp.body or b"")
 
 
 class _H3Protocol(QuicConnectionProtocol if HAS_AIOQUIC else object):
-    """HTTP/3 连接：解析 H3 请求并转发给内部明文站点"""
+    """HTTP/3 连接：解析 H3 请求，经 DoHFrontend.forward 交给 DoHServer 处理"""
 
     def __init__(self, quic=None, *, frontend: DoHFrontend, stream_handler=None):
         if HAS_AIOQUIC:
@@ -1149,26 +1067,51 @@ class _H3Protocol(QuicConnectionProtocol if HAS_AIOQUIC else object):
 QTYPE_NAMES = {v: k for k, v in dns.rdatatype.__dict__.items() if isinstance(v, int)}
 
 
-@web.middleware
-async def swallow_client_disconnect(request: web.Request, handler):
-    """吞掉「客户端提前断开」这类传输层异常（**模块级 new-style 中间件**）
+class DoHResponse:
+    """与传输无关的轻量 HTTP 响应（1.0.4 起替代 aiohttp.web.Response）。
 
-    DoH 客户端（浏览器 / 系统解析器）经常在请求体发完前就断开（超时重发、
-    页面切走、QUIC→TCP 回落）。aiohttp 默认会把 ConnectionResetError 冒到
-    error logger，打成一整段 `ERROR [aiohttp.server] ... traceback`。
+    只保留 DoH 处理函数真正用到的三个字段，由 DoHFrontend / _H3Protocol
+    按 HTTP/1.1、HTTP/2、HTTP/3 各自写回客户端：
 
-    必须放在模块级并加 ``@web.middleware``（设置 ``__middleware_version__=1``）：
-    写成实例方法时 aiohttp 会把它当成 **old-style** 中间件，按 ``m(app, handler)``
-    调用，于是 request 位置拿到的是 Application 对象 → 一访问
-    ``request.headers`` 就报 `'Application' object has no attribute 'headers'`。
+      - ``status``：HTTP 状态码
+      - ``headers``：响应头（键统一小写）
+      - ``body``：已编码的完整响应体 bytes
     """
-    try:
-        return await handler(request)
-    except (ConnectionResetError, ConnectionAbortedError,
-            BrokenPipeError, ConnectionError) as e:
-        logger.debug("DoH 客户端提前断开（%s %s）: %s",
-                     request.method, request.path, e)
-        return web.Response(status=499)
+
+    __slots__ = ("status", "body", "headers")
+
+    def __init__(
+        self,
+        *,
+        status: int = 200,
+        body: bytes = b"",
+        text: Optional[str] = None,
+        content_type: Optional[str] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ):
+        hdrs = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+        if text is not None:
+            body = text.encode("utf-8")
+            if "content-type" not in hdrs:
+                ct = content_type or "text/plain"
+                if "charset" not in ct.lower():
+                    ct += "; charset=utf-8"
+                hdrs["content-type"] = ct
+        elif content_type is not None and "content-type" not in hdrs:
+            ct = content_type
+            if ("charset" not in ct.lower()
+                    and (ct.startswith("text/") or ct.lower() == "application/json")):
+                ct += "; charset=utf-8"
+            hdrs["content-type"] = ct
+        self.status = int(status)
+        self.body = bytes(body or b"")
+        self.headers = hdrs
+
+
+def _json_response(data, status: int = 200) -> DoHResponse:
+    """等价于原先的 aiohttp.web.json_response(data, status=...)"""
+    body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    return DoHResponse(status=status, body=body, content_type="application/json")
 
 
 class DoHServer:
@@ -1201,28 +1144,10 @@ class DoHServer:
         self.ipv6_host = config.doh_ipv6_host
         self.ipv6_port = config.doh_ipv6_port
 
-        self.app = web.Application(
-            client_max_size=65536,
-            middlewares=[swallow_client_disconnect],
-        )
-        self._setup_routes()
-        self._runner: Optional[web.AppRunner] = None
-        self._sites: List[web.TCPSite] = []
         self._cleanup_task: Optional[asyncio.Task] = None
-
-        # 内部站点鉴权令牌：每次启动随机生成，只下发给本进程的协议前端。
-        # 内部站点只监听 127.0.0.1，但本机任意进程都能连 127.0.0.1，
-        # 没有它就能伪造 X-Forwarded-For 绕过限速、污染查询日志。
-        self._internal_token = secrets.token_hex(32)
 
         # 对外协议前端（TLS ALPN h2/http1.1 + QUIC h3）
         self._frontend: Optional[DoHFrontend] = None
-        # 内部明文 aiohttp 站点：只监听回环，端口由系统分配（0）。
-        # 地址来自 server.doh.internal_host（默认 127.0.0.1，只接受回环地址）；
-        # 早期这里是硬编码 "127.0.0.1"，无法在纯 IPv6 环境（无 IPv4 回环）下
-        # 改用 ::1。
-        self.internal_host = config.doh_internal_host
-        self.internal_port = 0
 
         # 并发控制
         self._concurrency_semaphore = asyncio.Semaphore(config.max_concurrent)
@@ -1260,25 +1185,6 @@ class DoHServer:
         return key + (source,) if source else key
 
     @staticmethod
-    def _client_ip(request) -> str:
-        """取客户端 IP：直连来源是本机（反向代理）时才信任 X-Forwarded-For
-
-        否则反代场景下 request.remote 恒为 127.0.0.1，会命中 localhost 例外
-        使 per-IP 限速完全失效；而对外部来源不信任该头可避免伪造绕过。
-        """
-        remote = request.remote or "unknown"
-        if remote in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
-            try:
-                xff = request.headers.get("X-Forwarded-For", "")
-            except Exception:
-                xff = ""
-            if xff:
-                first = xff.split(",")[0].strip()
-                if first:
-                    return first
-        return remote
-
-    @staticmethod
     def _is_negative_response(msg) -> bool:
         """RFC 2308：NXDOMAIN 或 NODATA（NOERROR 且无 answer）为负应答
 
@@ -1312,26 +1218,6 @@ class DoHServer:
         """
         return
 
-    def _setup_routes(self):
-        """注册路由"""
-        self.app.router.add_route("GET", self.doh_path, self.handle_get)
-        self.app.router.add_route("POST", self.doh_path, self.handle_post)
-
-    def _check_internal_token(self, request: web.Request) -> Optional[web.Response]:
-        """校验请求确实来自本进程的协议前端
-
-        内部站点只监听 127.0.0.1 的随机端口，但本机任意进程都能连 127.0.0.1：
-        没有这层校验，任何本机程序都能绕开 TLS 前端直连内部端口，并自带
-        X-Forwarded-For 伪造来源（绕过单 IP 限速、污染查询日志）。
-        """
-        token = request.headers.get(INTERNAL_TOKEN_HEADER, "")
-        if not token or not hmac.compare_digest(token, self._internal_token):
-            logger.debug(
-                "拒绝非前端的内部端口请求: remote=%s", request.remote
-            )
-            return web.Response(status=403, text="forbidden")
-        return None
-
     # ======================== 与传输无关的处理入口 ========================
 
     async def process_http_request(
@@ -1342,14 +1228,12 @@ class DoHServer:
         headers: Dict[str, str],
         body: bytes,
         client_ip: str,
-    ) -> web.Response:
-        """处理一个 DoH HTTP 请求（不依赖 ``web.Request``）
+    ) -> DoHResponse:
+        """处理一个 DoH HTTP 请求（不依赖任何 Web 框架对象）
 
-        两个调用方：
-          - TLS/H3 前端（``DoHFrontend``）：直接调用，**跳过内部 HTTP 转发**
-            （省掉 httpx + 一次 aiohttp 请求/响应往返，实测占 DoH 总耗时 ~74%）
-          - 内部明文站点（``handle_get`` / ``handle_post``）：校验 token 后调用，
-            行为与前端路径完全一致
+        唯一调用方是 TLS/H3 前端（``DoHFrontend``）：直接调用，**没有内部
+        HTTP 转发**（省掉一次完整 HTTP 请求/响应往返）。1.0.4 起不再有
+        内部 aiohttp 明文站点（原 handle_get / handle_post 一并删除）。
 
         参数：
             method: "GET" / "POST"（大写）
@@ -1357,11 +1241,11 @@ class DoHServer:
             query: 查询参数（已解码，同名取第一个）
             headers: 请求头（键全小写）
             body: POST 的 DNS wire 报文
-            client_ip: 客户端 IP（前端已知对端地址；内部站点经 X-Forwarded-For 还原）
+            client_ip: 客户端 IP（前端已知的对端地址）
         """
         if not path.startswith(self.doh_path) or any(
                 ch in path for ch in ("\r", "\n", "\0")):
-            return web.Response(status=400, text="invalid request target")
+            return DoHResponse(status=400, text="invalid request target")
 
         if method == "GET":
             dns_param = query.get("dns")
@@ -1372,9 +1256,9 @@ class DoHServer:
                         dns_param += "=" * padding
                     wire_data = base64.urlsafe_b64decode(dns_param)
                 except Exception:
-                    return web.Response(status=400, text="无效的 base64url 编码")
+                    return DoHResponse(status=400, text="无效的 base64url 编码")
                 if not wire_data or len(wire_data) < 12:
-                    return web.Response(status=400, text="DNS 消息长度不足")
+                    return DoHResponse(status=400, text="DNS 消息长度不足")
                 return await self._handle_dns_query(wire_data, client_ip, "wire")
 
             name_param = query.get("name")
@@ -1389,8 +1273,8 @@ class DoHServer:
             # 无法识别 → 根据 Accept 返回合适格式的帮助信息
             accept = headers.get("accept", "")
             if "application/dns-message" in accept:
-                return web.Response(status=400, text="缺少 dns 参数")
-            return web.Response(
+                return DoHResponse(status=400, text="缺少 dns 参数")
+            return DoHResponse(
                 status=400,
                 content_type="application/json",
                 text='{"error":"缺少参数","usage":{"wire_format":"?dns=<base64url>","json_api":"?name=<domain>&type=<record_type>"}}',
@@ -1401,71 +1285,33 @@ class DoHServer:
             if content_type not in ("application/dns-message", "application/octet-stream"):
                 accept = headers.get("accept", "")
                 if "application/dns-message" not in accept:
-                    return web.json_response(
+                    return _json_response(
                         {"error": "不支持的 Content-Type",
                          "supported": "application/dns-message"},
                         status=415,
                     )
-                return web.Response(status=415, text="需要 Content-Type: application/dns-message")
+                return DoHResponse(status=415, text="需要 Content-Type: application/dns-message")
             if not body or len(body) < 12:
-                return web.Response(status=400, text="空请求体或无效长度")
+                return DoHResponse(status=400, text="空请求体或无效长度")
             return await self._handle_dns_query(body, client_ip, "wire")
 
-        return web.Response(status=405, text="method not allowed")
-
-    # ======================== GET 处理（双格式自适应） ========================
-
-    async def handle_get(self, request: web.Request) -> web.Response:
-        """GET（内部站点入口）— 只做 token 校验，随后交给统一入口
-
-        真正的格式解析（?dns= / ?name=）在 process_http_request 里，前端直接
-        调用同一个函数，两条路径的行为因此完全一致。
-        """
-        rejected = self._check_internal_token(request)
-        if rejected is not None:
-            return rejected
-        query = {k: request.query.get(k) for k in ("dns", "name", "type", "cd")}
-        headers = {"accept": request.headers.get("Accept", "")}
-        return await self.process_http_request(
-            "GET", request.path, query, headers, b"", self._client_ip(request))
-
-    # ======================== POST 处理（Wire Format 专有） ========================
-
-    async def handle_post(self, request: web.Request) -> web.Response:
-        """POST（内部站点入口）— 只做 token 校验与读体，随后交给统一入口"""
-        rejected = self._check_internal_token(request)
-        if rejected is not None:
-            return rejected
-
-        headers = {
-            "content-type": request.headers.get("Content-Type", ""),
-            "accept": request.headers.get("Accept", ""),
-        }
-        try:
-            body = await request.read()
-        except (ConnectionResetError, ConnectionAbortedError,
-                BrokenPipeError, ConnectionError) as e:
-            # 客户端在请求体发完前断开（浏览器重发/切页）：不是服务端错误，
-            # 由中间件兜底会再收到一次，这里提前收尾避免多余的 ERROR+traceback。
-            logger.debug("DoH POST 请求体读取中断（客户端断开）: %s", e)
-            return web.Response(status=499)
-        return await self.process_http_request(
-            "POST", request.path, {}, headers, body, self._client_ip(request))
+        return DoHResponse(status=405, text="method not allowed")
 
     # ======================== JSON API 查询 ========================
 
     async def _handle_json_query(
         self, name: str, qtype_str: str = "A", cd_flag: bool = False,
         client_ip: str = "unknown",
-    ) -> web.Response:
+    ) -> DoHResponse:
         """处理 JSON API 格式的 DNS 查询
 
-        参数化（不再依赖 web.Request）：前端（TLS/H3）与内部站点都调用它。
+        参数化（不再依赖任何 Web 框架请求对象）：由前端（TLS/H3）经
+        process_http_request() 调用。
         """
         try:
             qtype = dns.rdatatype.from_text(qtype_str)
         except Exception:
-            return web.json_response(
+            return _json_response(
                 {"Status": 2, "Comment": f"无效的记录类型: {qtype_str}"}
             )
 
@@ -1476,7 +1322,7 @@ class DoHServer:
                 query.flags |= dns.flags.CD
             wire_data = query.to_wire()
         except Exception:
-            return web.json_response(
+            return _json_response(
                 {"Status": 2, "Comment": f"无效的域名: {name}"}
             )
 
@@ -1490,7 +1336,7 @@ class DoHServer:
             async with self._concurrency_semaphore:
                 json_result = await self._process_json_query(wire_data, client_ip)
 
-        return web.json_response(json_result)
+        return _json_response(json_result)
 
     async def _process_json_query(
         self, wire_data: bytes, client_ip: str = "unknown"
@@ -1726,10 +1572,11 @@ class DoHServer:
 
     async def _handle_dns_query(
         self, wire_data: bytes, client_ip: str, response_format: str = "wire"
-    ) -> web.Response:
+    ) -> DoHResponse:
         """处理 DNS 查询（Wire Format）- 按 response_format 返回
 
-        参数化（不再依赖 web.Request）：前端（TLS/H3）与内部站点都调用它。
+        参数化（不再依赖任何 Web 框架请求对象）：由前端（TLS/H3）经
+        process_http_request() 调用。
         """
         await self._qps_limiter.acquire()  # QPS 限速（所有客户端）
         if not self._is_localhost(client_ip):
@@ -1741,18 +1588,18 @@ class DoHServer:
             return await self._process_query(wire_data, client_ip, response_format)
 
     def _make_response(self, data: bytes, fmt: str = "wire",
-                    query: Optional[dns.message.Message] = None) -> web.Response:
+                    query: Optional[dns.message.Message] = None) -> DoHResponse:
         """创建 wire 格式的 DoH 响应
 
         注：JSON 响应由 _dns_response_to_json() 单独生成（_process_json_query
         走的是那条路径），原本永远不会被触发的 fmt=="json" 分支已删除。
         参数 fmt/query 保留以保持调用点兼容。
         """
-        return web.Response(body=data, content_type="application/dns-message")
+        return DoHResponse(body=data, content_type="application/dns-message")
 
     async def _process_query(
         self, wire_data: bytes, client_ip: str, response_format: str = "wire"
-    ) -> web.Response:
+    ) -> DoHResponse:
         """DNS 查询处理（含缓存、过滤、DNSSEC 验证、自定义 hosts）"""
         response_wire: Optional[bytes] = None
         upstream = ""
@@ -1766,7 +1613,7 @@ class DoHServer:
             # from_wire 约 60µs），前端其余代码与语义不变。
             query = parse_query_message(wire_data)
             if not query.question:
-                return web.Response(status=400, text="无效的 DNS 查询")
+                return DoHResponse(status=400, text="无效的 DNS 查询")
 
             question = query.question[0]
             qname_full = str(question.name)
@@ -1960,10 +1807,10 @@ class DoHServer:
         except dns.exception.DNSException as e:
             logger.warning("DNS 解析错误: %s", e)
             # 不回显内部异常文本（避免信息泄露）
-            return web.Response(status=400, text="DNS 解析错误")
+            return DoHResponse(status=400, text="DNS 解析错误")
         except Exception as e:
             logger.error("处理 DNS 查询异常: %s", e)
-            return web.Response(status=500, text="内部错误")
+            return DoHResponse(status=500, text="内部错误")
 
     async def _log_query(
         self,
@@ -1992,16 +1839,9 @@ class DoHServer:
     async def start(self):
         """启动 DoH 服务
 
-        与旧实现的关键区别：对外监听不再由 aiohttp 直接提供。aiohttp 只支持
-        HTTP/1.1，且不协商 ALPN（实测 ``selected_alpn_protocol()`` 为 None），
-        而 Windows 11 原生 DoH 客户端（Dnscache）只接受 ALPN=h2 的 HTTP/2，
-        因此旧实现在 Win11 里必然"设置显示已加密、实际完全不通"。
-
-        现在分成两层：
-
-            [DoHFrontend]  TLS（ALPN: h2 / http/1.1）+ QUIC（h3）
-                                 ↓ HTTP/1.1 明文，仅 127.0.0.1
-            [内部 aiohttp 站点]  现有查询/缓存/过滤/DNSSEC 逻辑（零改动）
+        1.0.4 起不再使用 aiohttp：对外由自研 DoHFrontend 提供 TLS
+        （ALPN: h2 / http/1.1）+ QUIC（h3）监听，请求在进程内直接调用本对象的
+        process_http_request()，不再创建内部明文 HTTP 站点，也没有回环转发。
 
         协议可用集合由 ``server.doh.protocols`` 决定（降级链 h3 → h2 → h1.1）。
         """
@@ -2019,35 +1859,10 @@ class DoHServer:
 
         protocols = DoHProtocols.from_config(self.config)
 
-        # ---------- 1) 内部 aiohttp 站点（明文，仅本机） ----------
-        self._runner = web.AppRunner(self.app)
-        await self._runner.setup()
-
         # 启动共享 PerIPRateLimiter（全局单例，含自身后台清理循环）
         self._per_ip_limiter.start()
 
-        internal_site = web.TCPSite(self._runner, self.internal_host, 0)
-        try:
-            await internal_site.start()
-        except OSError as e:
-            logger.error(
-                "DoH 内部站点启动失败（%s:随机端口）: %s", self.internal_host, e
-            )
-            raise
-        self._sites.append(internal_site)
-
-        internal_port = self._detect_internal_port(internal_site)
-        if not internal_port:
-            logger.error("DoH 内部站点端口探测失败，无法启动协议前端")
-            await self.stop()
-            return
-        self.internal_port = internal_port
-        logger.debug(
-            "DoH 内部站点 127.0.0.1:%d（仅本机、明文，供协议前端转发）",
-            internal_port,
-        )
-
-        # ---------- 2) 对外协议前端（TLS ALPN + QUIC） ----------
+        # 对外协议前端（TLS ALPN + QUIC），handler=self 即 DoHServer 本身
         self._frontend = DoHFrontend(
             host=self.host,
             port=self.port,
@@ -2057,10 +1872,7 @@ class DoHServer:
             cert_path=self.cert_path,
             key_path=self.key_path,
             doh_path=self.doh_path,
-            internal_host=self.internal_host,
-            internal_port=internal_port,
             protocols=protocols,
-            internal_token=self._internal_token,
             # 前端等待上游解析的**总预算**：必须覆盖「迭代首波（~3.5s）+ 回退
             # 加密上游（parallel_timeout）」两段。原来直接等于 parallel_timeout
             # （2s），会把任何需要迭代的冷查询提前截断成 504——这正是"启动后
@@ -2074,8 +1886,7 @@ class DoHServer:
             max_connections=int(
                 getattr(self.config, "doh_max_connections", 200) or 200
             ),
-            # 把自身注入前端：前端直接调用 process_http_request()，
-            # 不再经 httpx 转发到内部明文站点（省掉一次完整 HTTP 往返）
+            # 把自身注入前端：前端直接调用 process_http_request()
             handler=self,
         )
         try:
@@ -2089,7 +1900,7 @@ class DoHServer:
             raise
 
         # 监听在非回环地址时给出明确提示：HTTP/3 已自动强制 Retry 地址验证，
-        # 但仍建议确认是否真的需要对外暴露（内部明文站点只绑 127.0.0.1）。
+        # 但仍建议确认是否真的需要对外暴露。
         # 用实际绑定到的 IP 判断是否回环；host 是域名（例如 hosts 把 dns.example
         # 指向 127.0.0.1/::1）时不能按字面量当成公网地址误报警告。
         for target in self._frontend.bind_targets:
@@ -2111,24 +1922,8 @@ class DoHServer:
                 "HTTP/2，关闭后系统级 DoH 将无法工作（浏览器等自建 DoH 客户端不受影响）"
             )
 
-    def _detect_internal_port(self, site) -> Optional[int]:
-        """取 aiohttp TCPSite 实际绑定的端口（port=0 时由系统分配）"""
-        try:
-            sockets = getattr(site._server, "sockets", None)
-            if sockets:
-                return int(sockets[0].getsockname()[1])
-        except Exception:
-            pass
-        try:
-            addresses = self._runner.addresses if self._runner else None
-            if addresses:
-                return int(addresses[0][1])
-        except Exception:
-            pass
-        return None
-
     async def stop(self):
-        """停止 DoH 服务器（协议前端 + 内部站点）"""
+        """停止 DoH 服务器（自研协议前端；没有内部站点需要关闭）"""
         # 先停对外入口，避免停止过程中仍有新请求进来
         if self._frontend is not None:
             try:
@@ -2145,19 +1940,7 @@ class DoHServer:
             except asyncio.CancelledError:
                 pass
             self._cleanup_task = None
-        for site in self._sites:
-            try:
-                await site.stop()
-            except Exception as e:
-                logger.debug("DoH 站点停止异常: %s", e)
-        self._sites.clear()
-        if self._runner:
-            try:
-                await self._runner.cleanup()
-            except Exception as e:
-                logger.warning("DoH 服务器 cleanup 异常: %s", e)
-            self._runner = None
-            logger.info("DoH 服务器已停止")
+        logger.info("DoH 服务器已停止")
 
     async def restart(self):
         """重启 DoH 服务器（IP 切换后恢复监听）
@@ -2166,6 +1949,4 @@ class DoHServer:
         防止服务器在重启过程中永久挂掉。
         """
         await self.stop()
-        # 确保 _runner 被重置，避免 start() 使用已清理的旧 runner
-        self._runner = None
         await self.start()

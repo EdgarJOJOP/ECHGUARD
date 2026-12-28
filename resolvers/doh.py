@@ -1,98 +1,29 @@
 """
-DNS over HTTPS (DoH) 解析器
-使用 aiohttp 进行加密 DNS 查询，RFC 8484
-支持全局共享 aiohttp.ClientSession，避免每个上游独立连接池的内存浪费
+DNS over HTTPS (DoH) 解析器（RFC 8484 Wire Format POST）
 
 上游协议策略（用户指定）：
   **HTTP/1.1 全部禁用**，只允许 HTTP/3 与 HTTP/2——
   HTTP/3（aioquic）优先，h3 不可用时用 HTTP/2（httpx，ALPN=h2）；
   ALPN 未协商到 h2/h3（服务器只支持 h1.1）时该上游按失败处理，
   绝不静默降级到明文 HTTP/1.1。
+
+历史说明（2026-12）：早期版本用 aiohttp.ClientSession 发 HTTP/1.1 DoH 请求，
+禁掉 HTTP/1.1 后那条路径已经没有任何调用方。ResolverManager 里曾为此创建
+一个「全局共享 aiohttp 连接池」，但它从未被请求过（只建对象、不建连接）。
+本次把该死路径及其会话创建/关闭全部移除；DoH 上游的持久连接只剩 httpx
+（HTTP/2 多路复用）与 aioquic（HTTP/3）两种真实在用的池。
 """
 
 import asyncio
 import logging
-import socket
 import ssl
 import time
 from typing import List, Optional, Tuple, Dict
-
-import aiohttp
 
 from .base import BaseResolver
 from .doh3 import DoH3Client, ordered_endpoints
 
 logger = logging.getLogger("echguard.resolver.doh")
-
-
-class _MultiHostResolver:
-    """
-    多主机自定义 aiohttp DNS 解析器。
-    将多个主机名映射到预解析的 bootstrap IP 列表。
-    用于绕过系统 DNS 自引用（127.0.0.1）死锁。
-    支持 DoH 多上游共享同一 session 时各自的路由需求。
-    """
-
-    def __init__(self):
-        self._hostname_ips: Dict[str, List[str]] = {}
-        self._lock = asyncio.Lock()
-
-    def add_host(self, hostname: str, ips: List[str]):
-        """注册一个主机名及其 bootstrap IP 列表"""
-        if ips:
-            self._hostname_ips[hostname] = ips
-
-    async def resolve(self, host: str, port: int = 0, family: int = 0):
-        ips = self._hostname_ips.get(host)
-        if ips:
-            results = []
-            for ip in ips:
-                try:
-                    family_actual = socket.AF_INET6 if ":" in ip else socket.AF_INET
-                    results.append({
-                        "hostname": host,
-                        "host": ip,
-                        "port": port,
-                        "family": family_actual,
-                        "proto": socket.IPPROTO_TCP,
-                        "flags": socket.AI_NUMERICHOST,
-                    })
-                except Exception as e:
-                    logger.debug("MultiHostResolver 获取结果异常: %s", e)
-                    continue
-            return results
-        # 未知主机：返回空列表阻止回退系统 DNS（避免死锁）
-        logger.error("_MultiHostResolver: 未知主机 %s，拒绝回退系统 DNS", host)
-        return []
-
-    async def close(self):
-        pass
-
-
-class _StaticHostResolver:
-    """Static DNS resolver for a single hostname -> pre-resolved IPs."""
-    def __init__(self, hostname: str, ips: list):
-        self._hostname = hostname
-        self._ips = ips
-
-    async def resolve(self, host: str, port: int = 0, family: int = 0):
-        if host != self._hostname and host != host.split(':')[0]:
-            return []
-        results = []
-        for ip in self._ips:
-            try:
-                family_actual = socket.AF_INET6 if ":" in ip else socket.AF_INET
-                results.append({
-                    "hostname": host,
-                    "host": ip,
-                    "port": port,
-                    "family": family_actual,
-                    "proto": socket.IPPROTO_TCP,
-                    "flags": socket.AI_NUMERICHOST,
-                })
-            except Exception:
-                continue
-        return results
 
 
 class DoHResolver(BaseResolver):
@@ -105,8 +36,6 @@ class DoHResolver(BaseResolver):
                  connection_pool_size: int = 100, ech_config: bytes = b"",
                  connect_ips: Optional[List[str]] = None, concurrency: int = 100,
                  ca_path: str = "",
-                 shared_session: Optional[aiohttp.ClientSession] = None,
-                 shared_resolver: Optional[_MultiHostResolver] = None,
                  protocols: Optional[Dict[str, bool]] = None,
                  ciphers: str = ""):
         super().__init__(url, timeout, concurrency=concurrency)
@@ -126,10 +55,6 @@ class DoHResolver(BaseResolver):
         )
         self._ca_path = ca_path
         self._ssl_context = self._create_ssl_context()
-        # 共享 session（若提供则使用共享，否则自建）
-        self._shared_session = shared_session
-        self._shared_resolver = shared_resolver
-        self._own_session: Optional[aiohttp.ClientSession] = None
         # httpx 客户端（HTTP/2；HTTP/3 由 doh3.DoH3Client 提供）
         self._http_client = None
         # ---------- 上游协议策略（HTTP/1.1 永久禁用）----------
@@ -231,42 +156,6 @@ class DoHResolver(BaseResolver):
             return addr
         return addr.split(":")[0]
 
-    def _get_session(self) -> aiohttp.ClientSession:
-        """
-        获取 HTTP 会话。
-        优先使用共享 session（如果有），否则创建独立的 session。
-
-        NOTE：上游 DoH 的 HTTP/1.1 路径已按策略禁用（见模块 docstring），
-        本方法不再参与查询；保留它是为了共享 session 架构与 close/reset
-        流程保持可用（也为将来若需回退 h1.1 留出实现）。
-        """
-        # 共享 session 模式
-        if self._shared_session is not None:
-            return self._shared_session
-
-        # 独立 session 模式（向后兼容）
-        if self._own_session is None or self._own_session.closed:
-            pool_size = max(1, self._connection_pool_size)
-            resolver = None
-            if self._connect_ips and self._shared_resolver:
-                resolver = self._shared_resolver
-            elif self._connect_ips:
-                from .doh import _StaticHostResolver
-                resolver = _StaticHostResolver(self._get_hostname(), self._connect_ips)
-            connector = aiohttp.TCPConnector(
-                limit=pool_size,
-                limit_per_host=max(1, pool_size // 2),
-                ttl_dns_cache=300,
-                force_close=False,
-                ssl=self._ssl_context,
-                resolver=resolver,
-            )
-            self._own_session = aiohttp.ClientSession(
-                connector=connector,
-                timeout=aiohttp.ClientTimeout(total=self.timeout),
-            )
-        return self._own_session
-
     def _get_http_client(self):
         """返回缓存的 httpx AsyncClient（**仅 HTTP/2**）
 
@@ -281,6 +170,15 @@ class DoHResolver(BaseResolver):
         verify = self._ssl_context if self._ssl_context is not None else True
         self._http_client = httpx.AsyncClient(
             http2=True, verify=verify, timeout=self.timeout,
+            # 把 configuration 的 connection_pool_size 真正落到 HTTP/2 连接池：
+            # httpx 默认 max_connections=100 / max_keepalive_connections=20，
+            # 与 DoHResolver 的并发许可（concurrency=connection_pool_size，默认
+            # 1000）不一致；keepalive 上限过低会让突发后的空闲连接被立刻关掉，
+            # 下一波又要重新 TLS 握手。两个上限统一取连接池配置值。
+            limits=httpx.Limits(
+                max_connections=max(1, int(self._connection_pool_size)),
+                max_keepalive_connections=max(1, int(self._connection_pool_size)),
+            ),
         )
         logger.debug("DoH %s: HTTP/2 客户端已创建（HTTP/1.1 已禁用）", self.url)
         return self._http_client
@@ -494,14 +392,7 @@ class DoHResolver(BaseResolver):
             return await self._resolve_http2(query_bytes, deadline)
 
     async def close(self):
-        """关闭 HTTP 会话（仅关闭自有 session，不关闭共享 session）"""
-        if self._own_session and not self._own_session.closed:
-            try:
-                await self._own_session.close()
-            except Exception as e:
-                logger.debug("DoH 解析器关闭会话异常: %s", e)
-            self._own_session = None
-        # 关闭 httpx 客户端（HTTP/2 路径）
+        """关闭 httpx 客户端（HTTP/2）与 HTTP/3 连接。"""
         if self._http_client is not None and not self._http_client.is_closed:
             try:
                 await self._http_client.aclose()
@@ -525,7 +416,5 @@ class DoHResolver(BaseResolver):
         logger.debug("DoH %s: 持久连接已重置", self.url)
 
     async def close_idle(self):
-        """关闭自有 session（aiohttp 无"仅关空闲"API，等价于全量重置）。
-        共享 session 模式不受影响，由全局 session 管理连接生命周期。"""
-        if self._own_session and not self._own_session.closed:
-            await self.close()
+        """httpx 没有“只关空闲连接”的公开 API：等价于全量重置（下次查询惰性重建）。"""
+        await self.reset_connections()

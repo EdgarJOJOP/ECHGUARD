@@ -640,7 +640,13 @@ class ResourceOptimizer:
 
         if self.config.aggressive_gc:
 
-            gc.collect()
+            # 不再用 gc.collect()（默认 generation=2：全代 stop-the-world）。
+            # _light_optimize 在内存超过软限制 75% 时每 monitor_interval（默认
+            # 10 秒）就会跑一次；实测 1 万条真实缓存下 gen2 ≈ 24ms、而 gen1
+            # 仅 ≈ 0.1ms。轻度优化只需要清掉刚产生的年轻循环引用：gen1；
+            # 全代 GC 留给 _gc_loop / 内存压力>85% 的 _reduce_memory 路径，
+            # 避免为了「轻度」优化每 10 秒冻结一次事件循环。
+            gc.collect(generation=1)
 
         self._return_unused_memory_to_os()  # ★ 新增：轻度优化后也把冷页换出
 
@@ -762,6 +768,9 @@ class ResourceOptimizer:
 
     async def _gc_loop(self):
 
+        # 查询活跃度基线：用于判断最近一个 gc_interval 内是否有真实流量。
+        activity_mark = self._gc_activity_total()
+
         while self._running:
 
             try:
@@ -771,6 +780,10 @@ class ResourceOptimizer:
                 if not self._running:
 
                     break
+
+                activity_now = self._gc_activity_total()
+                recent_queries = max(0, activity_now - activity_mark)
+                activity_mark = activity_now
 
                 if HAS_PSUTIL and self._process is not None:
 
@@ -808,7 +821,17 @@ class ResourceOptimizer:
 
                 if self._gc_count % 3 == 0:
 
-                    gc.collect(generation=2)
+                    # 无内存压力时，全代 GC 只在「本周期没有查询」时执行：
+                    # 有流量时它只是把正在等上游的查询一起冻住 N 毫秒（实测
+                    # 2 万条缓存下 gen2 一次 ≈ 24-60ms；多线程调用也一样，
+                    # 因为 GIL 下 GC 是 stop-the-world）。有压力时上面
+                    # （>0.85 / >0.93）的分支已无条件执行 gen2，不受此影响。
+                    if recent_queries == 0:
+                        gc.collect(generation=2)
+                    else:
+                        logger.debug(
+                            "跳过本轮全代 GC：本周期有 %d 次查询活动，推迟到空闲周期"
+                            "（或内存压力 >85% 时立即执行）", recent_queries)
 
             except asyncio.CancelledError:
 
@@ -817,6 +840,23 @@ class ResourceOptimizer:
             except Exception as e:
 
                 logger.debug("优化器 GC 循环异常: %s", e)
+
+    def _gc_activity_total(self) -> int:
+        """自优化器视角的累计查询活跃度（命中+未命中计数、已落盘日志条数）。
+
+        只读两个既有的计数器，不增加每查询开销；任一属性缺失时按 0 处理。
+        """
+        total = 0
+        try:
+            st = self.cache._stats
+            total += int(st.get("hits", 0)) + int(st.get("misses", 0))
+        except Exception:
+            pass
+        try:
+            total += int(getattr(self.request_logger, "_total_logged", 0))
+        except Exception:
+            pass
+        return total
 
 
     async def get_memory_usage(self) -> dict:
