@@ -59,6 +59,14 @@ if str(PROJECT_ROOT) not in sys.path:
 #: cert_bootstrap.RENEW_BEFORE_DAYS 天会在此时自动续期并清理旧根证书）。
 CERT_MAINTENANCE_INTERVAL = 6 * 3600
 
+#: 证书文件指纹轻量巡检间隔（仅对 certs 文件做 sha256，不改根存储）。
+#: 运行中有人把证书文件替换成另一张（升级时从旧版复制 certs、手工恢复等），
+#: 旧实现只在 ensure 期间 before != after 才重启监听；外部替换时 before == after，
+#: 根存储被同步成新证书而监听仍使用启动时加载的旧证书，Windows DNS Client
+#: 会持续报 8048 unfamiliar Certificate Authority。巡检发现“磁盘 != 已加载”
+#: 后立即重新同步并 reload 加密监听，消除这段错配窗口。
+CERT_FILE_CHECK_INTERVAL = 30
+
 
 # ----- DNS 响应排序工具（放在 import 之前，供各 server 模块循环导入使用）-----
 
@@ -525,6 +533,10 @@ class DNSProxyApp:
         self._ntp_init_task: Optional[asyncio.Task] = None  # 启动时的异步 NTP 校时任务
         self._bootstrap_init_task: Optional[asyncio.Task] = None  # 启动时的异步 bootstrap DNS 任务
         self._certificate_maintenance_task: Optional[asyncio.Task] = None
+        self._certificate_watch_task: Optional[asyncio.Task] = None
+        # 最近一次成功启动/重启本地加密监听时，磁盘上证书文件的 sha256 快照。
+        # 用于发现“证书文件已被外部替换但监听仍用旧证书”的错配。
+        self._cert_applied_digests: dict = {}
         self._running = False
         self.network_monitor: Optional[NetworkMonitor] = None  # 网络连通性监控
 
@@ -1300,6 +1312,11 @@ class DNSProxyApp:
         证书导入系统根存储并清理旧证书，最后如检测到文件指纹变化且监听已在
         运行，则重启本地加密 DNS 监听加载新证书。证书生成与根存储 API 可能
         阻塞，放到工作线程执行，避免卡住已运行服务的事件循环。
+
+        变更判定同时对比 _cert_applied_digests（监听实际加载时的文件指纹）：
+        即使本次 ensure 前后文件相同（例如有人从旧版复制/手工恢复 certs），
+        只要与运行中监听加载的证书不同，根存储同步后也会重启监听，避免
+        根存储与监听实际提供的证书错配导致 Windows DNS Client 报 8048。
         """
         logger = logging.getLogger("echguard.app")
         pairs = configured_certificate_pairs(self.config)
@@ -1331,18 +1348,29 @@ class DNSProxyApp:
         except Exception as e:
             logger.warning("本地证书根存储同步异常: %s", e)
 
-        changed = any(
-            before.get(str(cert), "") != self._read_certificate_file(cert)
-            for cert, _ in pairs
+        current = {str(cert): self._read_certificate_file(cert) for cert, _ in pairs}
+        file_changed = before != current
+        served_drifted = (
+            bool(self._cert_applied_digests)
+            and current != self._cert_applied_digests
         )
+        changed = file_changed or served_drifted
         if changed and restart_if_changed and self._running:
-            await self._restart_local_encrypted_servers()
+            if await self._restart_local_encrypted_servers():
+                self._cert_applied_digests = current
+            else:
+                logger.warning(
+                    "本地 TLS 证书已变化但监听重启未全部成功；"
+                    "将保留旧指纹记录，稍后继续检测并重试"
+                )
         return changed
 
-    async def _restart_local_encrypted_servers(self):
+    async def _restart_local_encrypted_servers(self) -> bool:
         """本地证书续期后重启监听，让新证书立即生效（系统根存储已先更新）。"""
         logger = logging.getLogger("echguard.app")
-        logger.info("检测到本地 TLS 证书已续期，重启本地加密 DNS 监听以加载新证书...")
+        logger.info("检测到本地 TLS 证书已变化（续期或文件被替换），"
+                    "重启本地加密 DNS 监听以加载新证书...")
+        all_ok = True
         for name, server, enabled in (
             ("DoH", self.doh_server, self.config.doh_enabled),
             ("DoT", self.local_dot_server, self.config.local_dot_enabled),
@@ -1355,6 +1383,8 @@ class DNSProxyApp:
                 logger.info("  %s 监听已用新证书重启", name)
             except Exception as e:
                 logger.error("  %s 监听使用新证书重启失败: %s", name, e)
+                all_ok = False
+        return all_ok
 
     async def _certificate_maintenance_loop(self):
         """长期运行时定期检查证书到期/续期并清理根存储中的旧证书。"""
@@ -1369,6 +1399,37 @@ class DNSProxyApp:
                 break
             except Exception as e:
                 logger.warning("本地证书定期维护异常: %s", e)
+
+    def _current_certificate_digests(self) -> dict:
+        """当前配置证书文件的 sha256 快照（与 _read_certificate_file 同格式）。"""
+        pairs = configured_certificate_pairs(self.config)
+        return {str(cert): self._read_certificate_file(cert) for cert, _ in pairs}
+
+    async def _certificate_file_watch_loop(self):
+        """轻量巡检 certs 文件是否被外部替换；发现与运行中证书错配立即 reload。
+
+        仅读文件做 sha256，开销可忽略；只有与 _cert_applied_digests 不一致时
+        才走一次完整的 sync_trust_store + 重启加密监听。因此证书文件正常时
+        不会打扰服务，也不会每 30 秒写根存储。
+        """
+        logger = logging.getLogger("echguard.app")
+        while self._running:
+            try:
+                await asyncio.sleep(CERT_FILE_CHECK_INTERVAL)
+                if not self._running:
+                    break
+                current = self._current_certificate_digests()
+                applied = self._cert_applied_digests
+                if applied and current != applied:
+                    logger.info(
+                        "检测到本地 TLS 证书文件与运行中监听使用的证书不一致，"
+                        "重新同步根存储并重启本地加密监听..."
+                    )
+                    await self._ensure_local_certificates(restart_if_changed=True)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.warning("本地 TLS 证书文件巡检异常: %s", e)
 
     async def start(self):
         """启动所有服务"""
@@ -1423,6 +1484,7 @@ class DNSProxyApp:
         self._cache_prefetch_task = asyncio.create_task(self._cache_prefetch_loop())
         self._ntp_calibrate_task = asyncio.create_task(self._ntp_calibrate_loop())
         self._certificate_maintenance_task = asyncio.create_task(self._certificate_maintenance_loop())
+        self._certificate_watch_task = asyncio.create_task(self._certificate_file_watch_loop())
         logger.info("  - NTP 定时校准: 每 %d 秒", DRIFT_SAMPLE_INTERVAL)
 
         # 启动过滤规则定时更新（如果配置了远程 URL）
@@ -1450,6 +1512,8 @@ class DNSProxyApp:
         # 此时服务器已启动、DNS 缓存已有条目、规则也已就绪，扫描能真正生效
         await self._sweep_cache_after_filter_load()
 
+        # 监听已全部启动：记录它们此刻加载的证书指纹，供外部替换巡检比对。
+        self._cert_applied_digests = self._current_certificate_digests()
         logger.info("所有服务已启动！")
         # 启动后再次 GC
         gc.collect()
@@ -1556,7 +1620,8 @@ class DNSProxyApp:
         # 取消后台任务
         for task in [self._config_reload_task, self._cache_cleanup_task,
                      self._cache_prefetch_task, self._ntp_calibrate_task,
-                     self._filter_reload_task, self._certificate_maintenance_task]:
+                     self._filter_reload_task, self._certificate_maintenance_task,
+                     self._certificate_watch_task]:
             if task:
                 task.cancel()
                 try:
@@ -1564,6 +1629,7 @@ class DNSProxyApp:
                 except asyncio.CancelledError:
                     pass
         self._certificate_maintenance_task = None
+        self._certificate_watch_task = None
         # 停止过滤规则自动更新
         if self.filter_engine:
             await self.filter_engine.stop_auto_update()
@@ -1662,6 +1728,8 @@ class DNSProxyApp:
             except Exception:
                 pass
 
+        # 网络恢复会先停后启监听；记录重启后实际加载的证书指纹。
+        self._cert_applied_digests = self._current_certificate_digests()
         logger.info("所有加密 DNS 服务已恢复 (网络恢复)")
 
 
