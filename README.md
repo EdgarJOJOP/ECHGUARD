@@ -208,14 +208,14 @@ set "NUITKA_CACHE_DIR=%CD%\.nuitka-cache"
     --windows-console-mode=force ^
     --windows-icon-from-ico=assets/ECHGUARD.ico ^
     --product-name=ECHGUARD ^
-    --product-version=1.0.5 ^
-    --file-version=1.0.5 ^
+    --product-version=1.0.6 ^
+    --file-version=1.0.6 ^
     --output-dir=dist ^
     --output-filename=ECHGUARD.exe ^
     main.py
 ```
 
-也可以直接运行一键脚本（自动查找 `ziglang` 包内的 `zig.exe`、生成 `dist\ECHGUARD-windows-x64\` 并压缩为 `ECHGUARD-windows-x64.7z`）。解压后的初始目录只有 `ECHGUARD.exe`、`config.yaml`、`logs` 三项，首次运行后生成 `certs`：
+也可以直接运行一键脚本（自动查找 `ziglang` 包内的 `zig.exe`、生成 `dist\ECHGUARD-windows-x64\` 并压缩为 `ECHGUARD-windows-x64-1.0.6.7z`）。解压后的初始目录只有 `ECHGUARD.exe`、`config.yaml`、`logs` 三项，首次运行后生成 `certs`：
 
 ```bat
 packaging\windows\build_win.bat

@@ -488,6 +488,14 @@ class DoHFrontend:
             await self._serve_client(reader, writer)
 
     async def _serve_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        # 小包立即发送：DoH 请求/响应只有几十到几百字节，Nagle 算法会把
+        # 后续小包压到 ACK 才发（经典 40ms delay-ACK 交互）。服务端显式
+        # 关闭 Nagle，与 DoT/plain 服务端保持一致，降低单请求往返延迟。
+        try:
+            from dns_utils import enable_tcp_nodelay
+            enable_tcp_nodelay(writer)
+        except Exception:
+            pass
         peer = writer.get_extra_info("peername")
         peer_ip = str(peer[0]) if peer else "unknown"
         try:

@@ -18,6 +18,7 @@ for %%I in ("%ROOT%") do set "ROOT=%%~fI"
 pushd "%ROOT%" || exit /b 1
 
 if not defined PY set "PY=python"
+set "VER=1.0.6"
 set "NUITKA_CACHE_DIR=%ROOT%\.nuitka-cache"
 set "TEMP=%ROOT%\.nuitka-tmp"
 set "TMP=%ROOT%\.nuitka-tmp"
@@ -64,8 +65,8 @@ echo [3/4] Nuitka onefile build:
     --windows-console-mode=force ^
     --windows-icon-from-ico=assets/ECHGUARD.ico ^
     --product-name=ECHGUARD ^
-    --product-version=1.0.5 ^
-    --file-version=1.0.5 ^
+    --product-version=%VER% ^
+    --file-version=%VER% ^
     --output-dir=dist ^
     --output-filename=ECHGUARD.exe ^
     main.py
@@ -93,11 +94,11 @@ if not defined SEVENZIP (
 )
 if defined SEVENZIP (
     pushd "dist"
-    if exist "..\ECHGUARD-windows-x64.7z" del /q "..\ECHGUARD-windows-x64.7z"
-    "%SEVENZIP%" a -t7z -mx=9 -mmt=on "..\ECHGUARD-windows-x64.7z" "ECHGUARD-windows-x64" >nul
+    if exist "..\ECHGUARD-windows-x64-%VER%.7z" del /q "..\ECHGUARD-windows-x64-%VER%.7z"
+    "%SEVENZIP%" a -t7z -mx=9 -mmt=on "..\ECHGUARD-windows-x64-%VER%.7z" "ECHGUARD-windows-x64" >nul
     popd
     if errorlevel 1 goto :err
-    echo        archive: %ROOT%\ECHGUARD-windows-x64.7z
+    echo        archive: %ROOT%\ECHGUARD-windows-x64-%VER%.7z
 ) else (
     echo WARNING: 7-Zip not found; release folder is: %ROOT%\%RELEASE%
 )
